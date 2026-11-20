@@ -24,6 +24,7 @@
 (define test-files
   '("test-gradcheck"
     "test-am-models"
+    "test-specs"
     "test-mlp-mixer"
     "test-transformer"
     "test-resnet-numerical"

@@ -19,10 +19,14 @@
 
  (synopsis "Model components for nanograd.")
 
- (components (extension nanograd-transformer (source "transformer.scm")
+ (components (extension nanograd-blocks (source "blocks.scm")
                         (csc-options "-O2" "-d1"))
+             (extension nanograd-transformer (source "transformer.scm")
+                        (csc-options "-O2" "-d1")
+                        (component-dependencies nanograd-blocks))
              (extension nanograd-mlp-mixer (source "mlp-mixer.scm")
-                        (csc-options "-O2" "-d1"))
+                        (csc-options "-O2" "-d1")
+                        (component-dependencies nanograd-blocks))
              (extension nanograd-resnet (source "resnet.scm")
                         (csc-options "-O2" "-d1"))
              (extension nanograd-am-common (source "am-common.scm")

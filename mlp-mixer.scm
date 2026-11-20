@@ -1,9 +1,21 @@
 ;; MLP-Mixer Implementation for Nanograd
 ;; Based on "MLP-Mixer: An all-MLP Architecture for Vision" (Tolstikhin et al., 2021)
+;;
+;; The blocks are specs (see nanograd-spec): token mixing, channel
+;; mixing and the mixer block hold configuration only, and compute with
+;; any variable tree of the right names and shapes.  The constructors
+;; make-mixer-mlp, make-token-mixing-mlp, make-channel-mixing-mlp,
+;; make-mlp-mixer-block, make-rmsnorm-layer and make-layer-norm return
+;; the corresponding specs bound to freshly initialized variables.
 
 (module nanograd-mlp-mixer
   (
-   ;; Core components
+   ;; Specs
+   make-token-mixing-spec token-mixing-spec?
+   make-channel-mixing-spec
+   make-mixer-block-spec mixer-block-spec?
+
+   ;; Core components (bound layers)
    make-mixer-mlp
    make-token-mixing-mlp
    make-channel-mixing-mlp
@@ -28,194 +40,264 @@
    (srfi 4)
    yasos
    nanograd-autograd
+   nanograd-spec
    nanograd-layer
+   nanograd-blocks
    )
 
   (define-predicate mlp-mixer?)
   (define-operation (get-blocks mlp))
   (define-operation (num-blocks mlp))
-  
-  
+
   ;;; ==================================================================
-  ;;; Core MLP Building Block
+  ;;; Token Mixing
+  ;;; ==================================================================
+
+  (define-predicate token-mixing-spec?)
+
+  (define (make-token-mixing-spec seq-len
+                                  #!key
+                                  (kind 'gelu-mlp)
+                                  (expansion-factor 4)
+                                  (hidden-dim #f)
+                                  (use-bias #t)
+                                  (init 'uniform)
+                                  (dtype 'f32)
+                                  (name 'token-mix))
+    "Spec of token mixing: an MLP across the SEQ-LEN positions of a
+     (seq-len, d) input, applied to every feature column.
+
+       y = transpose(mlp(transpose(x)))
+
+     KIND selects the MLP: 'gelu-mlp (fc1, GELU, fc2) or 'swiglu (w1, w2,
+     w3).  Its hidden size is HIDDEN-DIM when given, otherwise
+     EXPANSION-FACTOR * SEQ-LEN.  The variables are those of the MLP, for
+     example (fc1 (weight . W1) (bias . b1)) (fc2 ...) with
+     W1 (hidden, seq-len)."
+    (let* ((name (->spec-name name))
+           (h (or hidden-dim (* expansion-factor seq-len)))
+           (mlp (make-mlp-spec kind seq-len h use-bias: use-bias init: init
+                               dtype: dtype name: name)))
+      (object
+       ((spec? self) #t)
+       ((token-mixing-spec? self) #t)
+       ((spec-name self) name)
+       ((spec-type self) 'token-mixing)
+
+       ((layer-init self #!key (rng #f))
+        (layer-init mlp rng: rng))
+
+       ((layer-apply self vars x #!key (training? #f))
+        (let-values (((y state) (layer-apply mlp vars (transpose-tensor x '(1 0))
+                                             training?: training?)))
+          (values (transpose-tensor y '(1 0)) state)))
+
+       ((layer-config self)
+        `((type . token-mixing)
+          (name . ,name)
+          (seq-len . ,seq-len)
+          (kind . ,kind)
+          (hidden-dim . ,h)
+          (use-bias . ,use-bias)
+          (init . ,init)
+          (dtype . ,dtype))))))
+
+  (register-spec-type!
+   'token-mixing
+   (lambda (c)
+     (make-token-mixing-spec (config-ref c 'seq-len)
+                             kind: (config-ref c 'kind)
+                             hidden-dim: (config-ref c 'hidden-dim)
+                             use-bias: (config-ref c 'use-bias)
+                             init: (config-ref c 'init)
+                             dtype: (config-ref c 'dtype)
+                             name: (config-ref c 'name))))
+
+  ;;; ==================================================================
+  ;;; Channel Mixing
+  ;;; ==================================================================
+
+  (define (make-channel-mixing-spec hidden-dim
+                                    #!key
+                                    (kind 'gelu-mlp)
+                                    (expansion-factor 4)
+                                    (mlp-hidden-dim #f)
+                                    (use-bias #t)
+                                    (init 'uniform)
+                                    (dtype 'f32)
+                                    (name 'channel-mix))
+    "Spec of channel mixing: an MLP over the HIDDEN-DIM features of each
+     position of a (seq-len, hidden-dim) input.  KIND selects the MLP:
+     'gelu-mlp or 'swiglu.  Its hidden size is MLP-HIDDEN-DIM when
+     given, otherwise EXPANSION-FACTOR * HIDDEN-DIM.  The spec is the MLP
+     spec itself (make-mixer-mlp-spec or make-swiglu-spec)."
+    (make-mlp-spec kind hidden-dim (or mlp-hidden-dim (* expansion-factor hidden-dim))
+                   use-bias: use-bias init: init dtype: dtype name: name))
+
+  ;;; ==================================================================
+  ;;; Mixer Block
+  ;;; ==================================================================
+
+  (define-predicate mixer-block-spec?)
+
+  (define (make-mixer-block-spec seq-len hidden-dim
+                                 #!key
+                                 (token-mlp 'gelu-mlp)
+                                 (channel-mlp 'gelu-mlp)
+                                 (token-expansion 4)
+                                 (channel-expansion 4)
+                                 (token-hidden-dim #f)
+                                 (channel-hidden-dim #f)
+                                 (use-bias #t)
+                                 (norm 'rmsnorm)
+                                 (learnable-norm #t)
+                                 (norm-position 'pre)
+                                 (eps 1e-6)
+                                 (init 'uniform)
+                                 (dtype 'f32)
+                                 (name 'mixer-block))
+    "Spec of one MLP-Mixer block on a (SEQ-LEN, HIDDEN-DIM) input, with
+     token mixing T, channel mixing C and normalizations N1, N2.
+
+     NORM-POSITION 'pre (as in modern transformers):
+       h = x + T(N1(x)),   y = h + C(N2(h))
+     NORM-POSITION 'post (as in the TRM reference code):
+       h = N1(x + T(x)),   y = N2(h + C(h))
+
+     TOKEN-MLP and CHANNEL-MLP select 'gelu-mlp or 'swiglu; the hidden
+     sizes are TOKEN-HIDDEN-DIM and CHANNEL-HIDDEN-DIM when given,
+     otherwise the expansion factors times SEQ-LEN and HIDDEN-DIM.
+     USE-BIAS applies to every dense layer.  NORM is 'rmsnorm or
+     'layernorm; LEARNABLE-NORM false gives RMSNorm without weight; EPS
+     is the normalization epsilon.  INIT selects the dense weight
+     initialization ('uniform or 'lecun-normal).
+
+     Variables, in this order: token-mix, channel-mix, norm1, norm2."
+    (unless (memq norm-position '(pre post))
+      (error 'make-mixer-block-spec "norm-position must be 'pre or 'post" norm-position))
+    (let* ((name (->spec-name name))
+           (token-mix (make-token-mixing-spec seq-len
+                                              kind: token-mlp
+                                              expansion-factor: token-expansion
+                                              hidden-dim: token-hidden-dim
+                                              use-bias: use-bias
+                                              init: init
+                                              dtype: dtype
+                                              name: 'token-mix))
+           (channel-mix (make-channel-mixing-spec hidden-dim
+                                                  kind: channel-mlp
+                                                  expansion-factor: channel-expansion
+                                                  mlp-hidden-dim: channel-hidden-dim
+                                                  use-bias: use-bias
+                                                  init: init
+                                                  dtype: dtype
+                                                  name: 'channel-mix))
+           (norm1 (make-norm-spec norm hidden-dim learnable-weight: learnable-norm
+                                  eps: eps dtype: dtype name: 'norm1))
+           (norm2 (make-norm-spec norm hidden-dim learnable-weight: learnable-norm
+                                  eps: eps dtype: dtype name: 'norm2))
+           (children (list token-mix channel-mix norm1 norm2)))
+      (object
+       ((spec? self) #t)
+       ((mixer-block-spec? self) #t)
+       ((spec-name self) name)
+       ((spec-type self) 'mixer-block)
+       ((layer-input-size self) hidden-dim)
+       ((layer-output-size self) hidden-dim)
+
+       ((layer-init self #!key (rng #f))
+        (init-children children rng))
+
+       ((layer-apply self vars x #!key (training? #f))
+        (define (sub spec state input)
+          (apply-child spec vars state input training?))
+        (case norm-position
+          ((pre)
+           (let*-values (((n1 s) (sub norm1 (vars-state vars) x))
+                         ((t s) (sub token-mix s n1))
+                         ((h) (add x t))
+                         ((n2 s) (sub norm2 s h))
+                         ((c s) (sub channel-mix s n2)))
+             (values (add h c) s)))
+          (else
+           (let*-values (((t s) (sub token-mix (vars-state vars) x))
+                         ((h s) (sub norm1 s (add x t)))
+                         ((c s) (sub channel-mix s h))
+                         ((y s) (sub norm2 s (add h c))))
+             (values y s)))))
+
+       ((layer-config self)
+        `((type . mixer-block)
+          (name . ,name)
+          (seq-len . ,seq-len)
+          (hidden-dim . ,hidden-dim)
+          (token-mlp . ,token-mlp)
+          (channel-mlp . ,channel-mlp)
+          (token-hidden-dim . ,(or token-hidden-dim (* token-expansion seq-len)))
+          (channel-hidden-dim . ,(or channel-hidden-dim (* channel-expansion hidden-dim)))
+          (use-bias . ,use-bias)
+          (norm . ,norm)
+          (learnable-norm . ,learnable-norm)
+          (norm-position . ,norm-position)
+          (eps . ,eps)
+          (init . ,init)
+          (dtype . ,dtype))))))
+
+  (register-spec-type!
+   'mixer-block
+   (lambda (c)
+     (make-mixer-block-spec (config-ref c 'seq-len) (config-ref c 'hidden-dim)
+                            token-mlp: (config-ref c 'token-mlp)
+                            channel-mlp: (config-ref c 'channel-mlp)
+                            token-hidden-dim: (config-ref c 'token-hidden-dim)
+                            channel-hidden-dim: (config-ref c 'channel-hidden-dim)
+                            use-bias: (config-ref c 'use-bias)
+                            norm: (config-ref c 'norm)
+                            learnable-norm: (config-ref c 'learnable-norm)
+                            norm-position: (config-ref c 'norm-position)
+                            eps: (config-ref c 'eps)
+                            init: (config-ref c 'init)
+                            dtype: (config-ref c 'dtype)
+                            name: (config-ref c 'name))))
+
+  ;;; ==================================================================
+  ;;; Bound layers
   ;;; ==================================================================
 
   (define (make-mixer-mlp input-dim hidden-dim #!key (dtype 'f32) (name "MixerMLP"))
-    "Create a simple two-layer MLP with GELU activation.
-     
-     Architecture: Linear(input-dim -> hidden-dim) -> GELU -> Linear(hidden-dim -> input-dim)
-     
-     This is the basic building block used in both token and channel mixing.
-     
-     Parameters:
-       input-dim  : Input dimension
-       hidden-dim : Hidden layer dimension (typically 4x input-dim for channel mixing)
-       dtype      : Data type (f32 or f64)
-       name       : Layer name for debugging
-     
-     Returns: YASOS object with forward method
-     
+    "Two-layer MLP with GELU activation, bound to fresh variables:
+     Linear(input-dim -> hidden-dim) -> GELU -> Linear(hidden-dim -> input-dim).
+     See make-mixer-mlp-spec.
+
      Example:
        (define mlp (make-mixer-mlp 128 512 dtype: 'f32))
-       (define output (forward mlp input))
-     "
-    (let ((layer1 (make-dense-layer input-dim hidden-dim dtype: dtype name: (format "~A-Dense1" name)))
-          (layer2 (make-dense-layer hidden-dim input-dim dtype: dtype name: (format "~A-Dense2" name)))
-          (activation (make-gelu)))
-      
-      (object
-       ;; Forward method
-       ((forward self input)
-        (let* ((h1 (forward layer1 input))
-               (h2 (activation-forward activation h1))
-               (output (forward layer2 h2)))
-          output))
-       
-       ;; Parameters method
-       ((parameters self)
-        (append (parameters layer1)
-                (parameters layer2)))
-       
-       ;; Name method
-       ((layer-name self) name)
-       
-       ;; Standard layer protocol
-       ((layer? self) #t)
-       ((set-training-mode! self train?) (void))
-       ((set-eval-mode! self) (void))
-       
-       ((zero-grad-layer! self)
-        (zero-grad-layer! layer1)
-        (zero-grad-layer! layer2))
-        
+       (define output (forward mlp input))"
+    (bind-init (make-mixer-mlp-spec input-dim hidden-dim dtype: dtype name: name)))
 
-       )))
+  (define (make-token-mixing-mlp seq-len hidden-dim #!key (expansion-factor 4) (dtype 'f32)
+                                 (name "TokenMixing"))
+    "Token mixing MLP across the SEQ-LEN positions of a (seq-len,
+     hidden-dim) input, with GELU and hidden size EXPANSION-FACTOR *
+     SEQ-LEN, bound to fresh variables.  See make-token-mixing-spec.
 
-  ;;; ==================================================================
-  ;;; Token Mixing MLP
-  ;;; ==================================================================
-
-  (define (make-token-mixing-mlp seq-len hidden-dim #!key (expansion-factor 4) (dtype 'f32) (name "TokenMixing"))
-    "Create token mixing MLP that operates across sequence positions.
-     
-     Token mixing mixes information ACROSS different tokens (positions) in the sequence,
-     allowing tokens to communicate. This is the spatial mixing operation.
-     
-     Operation:
-       1. Transpose: (seq-len, hidden-dim) -> (hidden-dim, seq-len)
-       2. Apply MLP across seq-len dimension
-       3. Transpose back: (hidden-dim, seq-len) -> (seq-len, hidden-dim)
-     
-     The MLP learns to mix tokens: each position can see and combine information
-     from all other positions.
-     
-     Parameters:
-       seq-len          : Sequence length (number of tokens)
-       hidden-dim       : Hidden dimension per token
-       expansion-factor : Hidden layer expansion (typically 4)
-       dtype            : Data type
-       name             : Layer name
-     
-     Returns: YASOS object with forward method
-     
      Example (TRM usage):
        ;; For a 6x6 grid flattened to 36 tokens
        (define token-mixer (make-token-mixing-mlp 36 128))
-       (define mixed (forward token-mixer input))  ; input: (36, 128)
-     "
-    (let* ((mlp-hidden-dim (* expansion-factor seq-len))
-           (mlp (make-mixer-mlp seq-len mlp-hidden-dim dtype: dtype name: (format "~A-MLP" name))))
-      
-      (object
-       ;; Forward method
-       ((forward self input)
-        ;; Input: (seq-len, hidden-dim)
-        ;; Transpose to (hidden-dim, seq-len) to work on tokens dimension
-        (let* ((transposed (transpose-tensor input '(1 0)))  ; (hidden-dim, seq-len)
-               ;; Apply MLP along the last dimension (seq-len)
-               ;; Each row (feature) now mixes across all tokens
-               (mixed (forward mlp transposed))       ; (hidden-dim, seq-len)
-               ;; Transpose back
-               (output (transpose-tensor mixed '(1 0))))     ; (seq-len, hidden-dim)
-          output))
-       
-       ;; Parameters
-       ((parameters self)
-        (parameters mlp))
-       
-       ;; Name
-       ((layer-name self) name)
-       
-       ;; Layer protocol
-       ((layer? self) #t)
-       ((set-training-mode! self train?) (void))
-       ((set-eval-mode! self) (void))
+       (define mixed (forward token-mixer input))  ; input: (36, 128)"
+    (bind-init (make-token-mixing-spec seq-len expansion-factor: expansion-factor
+                                       dtype: dtype name: name)))
 
-       ((zero-grad-layer! self)
-        (zero-grad-layer! mlp))
+  (define (make-channel-mixing-mlp hidden-dim #!key (expansion-factor 4) (dtype 'f32)
+                                   (name "ChannelMixing"))
+    "Channel mixing MLP over the HIDDEN-DIM features of each position,
+     with GELU and hidden size EXPANSION-FACTOR * HIDDEN-DIM, bound to
+     fresh variables.  See make-channel-mixing-spec.
 
-       )))
-
-  ;;; ==================================================================
-  ;;; Channel Mixing MLP
-  ;;; ==================================================================
-
-  (define (make-channel-mixing-mlp hidden-dim #!key (expansion-factor 4) (dtype 'f32) (name "ChannelMixing"))
-    "Create channel mixing MLP that operates across feature dimensions.
-     
-     Channel mixing mixes information WITHIN each token across different features.
-     This is the feature mixing operation applied independently to each position.
-     
-     Operation:
-       Apply MLP directly to (seq-len, hidden-dim) tensor.
-       Each token's features are mixed independently.
-     
-     The MLP learns feature combinations: each position's features interact
-     but different positions don't communicate (that's token mixing's job).
-     
-     Parameters:
-       hidden-dim       : Hidden dimension (feature size)
-       expansion-factor : Hidden layer expansion (typically 4)
-       dtype            : Data type
-       name             : Layer name
-     
-     Returns: YASOS object with forward method
-     
      Example:
        (define channel-mixer (make-channel-mixing-mlp 128))
-       (define mixed (forward channel-mixer input))  ; input: (seq-len, 128)
-     "
-    (let* ((mlp-hidden-dim (* expansion-factor hidden-dim))
-           (mlp (make-mixer-mlp hidden-dim mlp-hidden-dim dtype: dtype name: (format "~A-MLP" name))))
-      
-      (object
-
-       ;; Forward method
-       ((forward self input)
-        ;; Input: (seq-len, hidden-dim)
-        ;; Apply MLP directly - each row processed independently
-        (forward mlp input))  ; (seq-len, hidden-dim)
-       
-       ;; Parameters
-       ((parameters self)
-        (parameters mlp))
-       
-       ;; Name
-       ((layer-name self) name)
-       
-       ;; Layer protocol
-       ((layer? self) #t)
-       ((set-training-mode! self train?) (void))
-       ((set-eval-mode! self) (void))
-
-       ((zero-grad-layer! self)
-        (zero-grad-layer! mlp))
-
-       )))
-
-  ;;; ==================================================================
-  ;;; MLP-Mixer Block
-  ;;; ==================================================================
+       (define mixed (forward channel-mixer input))  ; input: (seq-len, 128)"
+    (bind-init (make-channel-mixing-spec hidden-dim expansion-factor: expansion-factor
+                                         dtype: dtype name: name)))
 
   (define (make-mlp-mixer-block seq-len 
                                 hidden-dim
@@ -225,87 +307,22 @@
                                 (use-rmsnorm #t)
                                 (dtype 'f32)
                                 (name "MixerBlock"))
-    "Create a single MLP-Mixer block with both token and channel mixing.
-     
-     Architecture (Pre-Norm variant, better for TRM):
-       x -> RMSNorm -> TokenMixing -> Add(x, .) -> RMSNorm -> ChannelMixing -> Add(., .)
-     
-     This is the core building block. A full MLP-Mixer stacks multiple blocks.
-     
-     Why Pre-Norm (RMSNorm before mixing):
-       - More stable training for deep networks
-       - Better for recursive models like TRM
-       - Used in modern transformers (GPT, LLaMA)
-     
-     Parameters:
-       seq-len           : Sequence length (number of tokens/patches)
-       hidden-dim        : Hidden dimension (features per token)
-       token-expansion   : Expansion factor for token mixing MLP (default 4)
-       channel-expansion : Expansion factor for channel mixing MLP (default 4)
-       use-rmsnorm       : Use RMSNorm (True) or LayerNorm (False)
-       dtype             : Data type
-       name              : Block name
-     
-     Returns: YASOS object with forward method
-     
+    "One pre-norm MLP-Mixer block, bound to fresh variables:
+       x -> Norm -> TokenMixing -> Add(x, .) -> Norm -> ChannelMixing -> Add(., .)
+     with GELU MLPs and RMSNorm (USE-RMSNORM true) or LayerNorm.  See
+     make-mixer-block-spec for the other configurations.
+
      Example - TRM with 6x6 grid:
        (define block (make-mlp-mixer-block 36 128  ; 36 patches, 128 features
                                           token-expansion: 4
                                           channel-expansion: 4))
-       (define output (forward block input))
-     "
-    (let ((token-mixing (make-token-mixing-mlp seq-len hidden-dim 
-                                               expansion-factor: token-expansion
-                                               dtype: dtype
-                                               name: (format "~A-TokenMix" name)))
-          (channel-mixing (make-channel-mixing-mlp hidden-dim
-                                                   expansion-factor: channel-expansion
-                                                   dtype: dtype
-                                                   name: (format "~A-ChannelMix" name)))
-          (norm1 (if use-rmsnorm
-                     (make-rmsnorm-layer `(,hidden-dim) dtype: dtype name: (format "~A-Norm1" name))
-                     (make-layer-norm `(,hidden-dim) dtype: dtype name: (format "~A-Norm1" name))))
-          (norm2 (if use-rmsnorm
-                     (make-rmsnorm-layer `(,hidden-dim) dtype: dtype name: (format "~A-Norm2" name))
-                     (make-layer-norm `(,hidden-dim) dtype: dtype name: (format "~A-Norm2" name)))))
-      
-      (object
-       ;; Forward method with skip connections
-       ((forward self input)
-        ;; Token mixing path
-        (let* ((normed1 (forward norm1 input))
-               (token-mixed (forward token-mixing normed1))
-               (skip1 (add input token-mixed))  ; Skip connection
-               
-               ;; Channel mixing path
-               (normed2 (forward norm2 skip1))
-               (channel-mixed (forward channel-mixing normed2))
-               (output (add skip1 channel-mixed)))  ; Skip connection
-          output))
-       
-       ;; Parameters
-       ((parameters self)
-        (append (parameters token-mixing)
-                (parameters channel-mixing)
-                (parameters norm1)
-                (parameters norm2)))
-       
-       ;; Name
-       ((layer-name self) name)
-       
-       ;; Layer protocol
-       ((layer? self) #t)
-       ((set-training-mode! self train?) (void))
-       ((set-eval-mode! self) (void))
-
-       ((zero-grad-layer! self)
-        (zero-grad-layer! token-mixing)
-        (zero-grad-layer! channel-mixing)
-        (zero-grad-layer! norm1)
-        (zero-grad-layer! norm2)
-        )
-
-       )))
+       (define output (forward block input))"
+    (bind-init (make-mixer-block-spec seq-len hidden-dim
+                                      token-expansion: token-expansion
+                                      channel-expansion: channel-expansion
+                                      norm: (if use-rmsnorm 'rmsnorm 'layernorm)
+                                      dtype: dtype
+                                      name: name)))
 
   ;;; ==================================================================
   ;;; Full MLP-Mixer Model
@@ -402,93 +419,21 @@
 
 
   ;;; ==================================================================
-  ;;; LayerNorm Layer Wrapper
+  ;;; Normalization layers
   ;;; ==================================================================
+
   (define (make-layer-norm normalized-shape #!key (eps 1e-6) (dtype 'f32) (name "LayerNorm"))
-    "Create a LayerNorm layer over the last axis.
-
+    "LayerNorm over the last axis, bound to fresh variables:
      y = gamma * (x - mean(x)) / sqrt(var(x) + eps) + beta, per row,
-     with learnable gamma (initialized to 1) and beta (initialized to 0)."
-    (let ((gamma (make-parameter-tensor normalized-shape 1.0 dtype: dtype))
-          (beta (make-parameter-tensor normalized-shape 0.0 dtype: dtype)))
-      (object
-       ((forward self input)
-        (layer-norm input gamma beta epsilon: eps))
-
-       ((zero-grad-layer! self)
-        (zero-grad! gamma)
-        (zero-grad! beta))
-
-       ((parameters self)
-        (list gamma beta))
-
-       ((layer-name self) name)
-
-       ((layer? self) #t)
-       ((set-training-mode! self train?) (void))
-       ((set-eval-mode! self) (void)))))
-
-  ;;; ==================================================================
-  ;;; RMSNorm Layer Wrapper
-  ;;; ==================================================================
+     with learnable gamma (initialized to 1) and beta (initialized to 0).
+     See make-layer-norm-spec."
+    (bind-init (make-layer-norm-spec normalized-shape eps: eps dtype: dtype name: name)))
 
   (define (make-rmsnorm-layer normalized-shape #!key (eps 1e-6) (dtype 'f32) (name "RMSNorm"))
-    "Create RMSNorm layer object that wraps the rmsnorm operation.
-     
-     RMSNorm (Root Mean Square Normalization) is simpler and faster than LayerNorm,
-     and works better for many modern architectures (used in LLaMA, Mistral, etc.).
-     
-     Formula: y = x / RMS(x) * g
-     where RMS(x) = sqrt(mean(x^2) + eps)
-     
-     Parameters:
-       normalized-shape : Shape of the normalization dimension
-       eps              : Small constant for numerical stability
-       dtype            : Data type
-       name             : Layer name
-     
-     Returns: YASOS object with forward method
-     "
-    ;; Create learnable scale parameter (g in formula)
-    (let ((scale (make-parameter-tensor normalized-shape 1.0 dtype: dtype name: (format "~A-scale" name))))
-             
-      (object
-       ;; Forward
-       ((forward self input)
-        (let ((normed (rmsnorm input scale epsilon: eps)))
-          normed))
-       
-       ;; Parameters
-       ((parameters self)
-        (list scale))
-
-       ((zero-grad-layer! self)
-        (zero-grad! scale))
-       
-       ;; Name
-       ((layer-name self) name)
-       
-       ;; Layer protocol
-       ((layer? self) #t)
-       ((set-training-mode! self train?) (void))
-       ((set-eval-mode! self) (void))
-       )
-      ))
-
-  ;;; ==================================================================
-  ;;; Helper: Create Parameter Tensor
-  ;;; ==================================================================
-
-  (define (make-parameter-tensor shape init-value #!key (dtype 'f32) (name "param"))
-    "Create a learnable parameter tensor initialized to a constant.
-     
-     For scale parameters in normalization layers.
-     "
-    (let* ((size (apply * shape))
-           (data (case dtype
-                   ((f32) (make-f32vector size init-value))
-                   ((f64) (make-f64vector size init-value))
-                   (else (error "Unsupported dtype" dtype)))))
-      (make-base-tensor data shape dtype #t)))
+    "RMSNorm over the last axis with a learnable scale g (initialized to
+     1), bound to fresh variables:
+       y = x / RMS(x) * g,   RMS(x) = sqrt(mean(x^2) + eps)
+     See make-rmsnorm-spec."
+    (bind-init (make-rmsnorm-spec normalized-shape eps: eps dtype: dtype name: name)))
 
 ) ;; end module
