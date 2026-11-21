@@ -444,6 +444,85 @@
                  (< (gradient-error post vars x) gradcheck-tol))))
 
 ;;; ==================================================================
+;;; Batch inputs
+;;; ==================================================================
+
+;; SPEC applied to a batch stacked from EXAMPLES equals SPEC applied to
+;; each example, and its parameter gradients are the sums of the
+;; per-example gradients.  Returns the largest difference found.
+(define (batch-difference spec vars examples)
+  (let* ((leaves (tree-leaves (vars-params vars)))
+         (grads (lambda ()
+                  (append-map (lambda (p) (f64vector->list (tensor-grad p))) leaves)))
+         (batch (stack-examples (map detach examples)))
+         (y (apply-output spec vars batch)))
+    (for-each zero-grad! leaves)
+    (backward! (sum-tensor (mul y y)))
+    (let ((batch-grads (grads)))
+      (for-each zero-grad! leaves)
+      (let ((ys (map (lambda (x)
+                       (let ((yx (apply-output spec vars (detach x))))
+                         (backward! (sum-tensor (mul yx yx)))
+                         yx))
+                     examples)))
+        (max (fold max 0.0 (map (lambda (a b) (abs (- a b)))
+                                (data->list y) (append-map data->list ys)))
+             (fold max 0.0 (map (lambda (a b) (abs (- a b)))
+                                batch-grads (grads))))))))
+
+(test-group "Batch Inputs"
+  (let* ((spec (make-embedding-spec 7 3 dtype: 'f64 scale: 2.0))
+         (vars (layer-init spec rng: (make-rng 20)))
+         (rows (lambda (ids) (apply-output spec vars ids))))
+    (assert-shape '(2 4 3) (rows '((1 2 3 4) (0 6 5 1))) "embedding of two token lists")
+    (test "embedding of a batch = embeddings of its lists"
+          (append (data->list (rows '(1 2 3 4))) (data->list (rows '(0 6 5 1))))
+          (data->list (rows '((1 2 3 4) (0 6 5 1)))))
+    (assert-shape '(2 2 3)
+                  (rows (make-base-tensor (f64vector 1.0 2.0 3.0 4.0) '(2 2) 'f64 #f))
+                  "embedding of a (2, 2) tensor of ids")
+    (test-assert "token lists of different lengths are an error"
+                 (raises? (lambda () (rows '((1 2) (3)))))))
+
+  (let* ((spec (make-token-mixing-spec 4 kind: 'swiglu hidden-dim: 8 dtype: 'f64))
+         (vars (layer-init spec rng: (make-rng 21))))
+    (test-assert "token mixing: batch = examples"
+                 (< (batch-difference spec vars (list (make-input '(4 3) dtype: 'f64)
+                                                      (make-input '(4 3) dtype: 'f64)))
+                    1e-12)))
+
+  (let* ((spec (make-mixer-block-spec 4 6 dtype: 'f64 eps: 1e-5 norm-position: 'post
+                                      token-mlp: 'swiglu channel-mlp: 'swiglu
+                                      use-bias: #f learnable-norm: #f init: 'lecun-normal))
+         (vars (layer-init spec rng: (make-rng 22)))
+         (examples (list (make-input '(4 6) dtype: 'f64) (make-input '(4 6) dtype: 'f64)
+                         (make-input '(4 6) dtype: 'f64))))
+    (assert-shape '(3 4 6) (apply-output spec vars (stack-examples examples))
+                  "mixer block keeps the batch shape")
+    (test-assert "mixer block: batch = examples"
+                 (< (batch-difference spec vars examples) 1e-12))
+    (test-assert "mixer block on a batch: finite differences (f64)"
+                 (< (gradient-error spec vars (stack-examples examples)) gradcheck-tol)))
+
+  (let* ((rope (make-rope-embedding 8 2 dtype: 'f64))
+         (spec (make-transformer-block-spec 4 2 8 rope: rope dtype: 'f64 norm-position: 'post
+                                            use-bias: #f learnable-norm: #f))
+         (vars (layer-init spec rng: (make-rng 23)))
+         (examples (list (make-input '(3 4) dtype: 'f64) (make-input '(3 4) dtype: 'f64))))
+    (assert-shape '(2 3 4) (apply-output spec vars (stack-examples examples))
+                  "transformer block keeps the batch shape")
+    (test-assert "transformer block with RoPE: batch = examples"
+                 (< (batch-difference spec vars examples) 1e-12))
+    (test-assert "transformer block on a batch: finite differences (f64)"
+                 (< (gradient-error spec vars (stack-examples examples)) gradcheck-tol))
+    (test-assert "attention with a KV cache rejects a batch"
+                 (raises? (lambda ()
+                            (apply-output (make-attention-spec 4 2 dtype: 'f64)
+                                          (layer-init (make-attention-spec 4 2 dtype: 'f64))
+                                          (stack-examples examples)
+                                          kv-cache: (make-kv-cache 1 2 8 2 dtype: 'f64)))))))
+
+;;; ==================================================================
 ;;; Bound constructors
 ;;; ==================================================================
 

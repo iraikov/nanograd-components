@@ -48,6 +48,7 @@
    embedding-lookup
    slice-columns
    concat-columns
+   stack-examples
 
    ;; Feed-Forward Network
    make-ffn-block
@@ -162,6 +163,40 @@
            xs))
         result)))
 
+  (define (stack-examples xs)
+    "Stack tensors of equal shape s along a new first axis, giving shape
+     (length XS) followed by s.  The gradient of each input is its slice
+     of the output gradient."
+    (let* ((x0 (car xs))
+           (dtype (tensor-dtype x0))
+           (shape (tensor-shape x0))
+           (size (apply * shape))
+           (count (length xs))
+           (out (with-dtype dtype (vec (* count size) 0.0)))
+           (requires-grad? (any tensor-requires-grad? xs)))
+      (let loop ((xs xs) (i 0))
+        (unless (null? xs)
+          (with-dtype dtype
+            (copy-to out (tensor-data (car xs)) Yoffset: (* i size) size: size))
+          (loop (cdr xs) (+ i 1))))
+      (let ((result (make-base-tensor out (cons count shape) dtype requires-grad?)))
+        (when requires-grad?
+          (set-backward-fn!
+           result
+           (lambda ()
+             (let ((g (tensor-grad result)))
+               (let loop ((xs xs) (i 0))
+                 (unless (null? xs)
+                   (let ((x (car xs)))
+                     (when (tensor-requires-grad? x)
+                       (let ((gx (with-dtype dtype (vec size 0.0))))
+                         (with-dtype dtype
+                           (copy-to gx g Xoffset: (* i size) size: size))
+                         (add-to-grad! x gx))))
+                   (loop (cdr xs) (+ i 1))))))
+           xs))
+        result)))
+
   ;; embedding-lookup is defined in nanograd-blocks and re-exported
   ;; from this module.
 
@@ -221,16 +256,18 @@
        ((zero-grad-layer! self) (void)))))
 
   (define (rope-rotate-rows x rope start-pos)
-    "Rotate the rows of X (seq_len, d) with RoPE.
+    "Rotate the rows of X (seq_len, d), or of each example of a batch X
+     (b, seq_len, d), with RoPE.
 
-     Row t is taken to sit at position START-POS + t.  Each row is split
+     Row t of a sequence is taken to sit at position START-POS + t.  Each row is split
      into heads of width (rope-head-size ROPE); inside a head the pair
      (x_2i, x_2i+1) is rotated by the angle for pair index i.  The
      backward pass applies the inverse rotation to the gradient."
     (let* ((dtype (tensor-dtype x))
            (shape (tensor-shape x))
-           (rows (car shape))
-           (d (cadr shape))
+           (d (last shape))
+           (rows (quotient (apply * shape) d))
+           (seq-len (if (> (length shape) 2) (list-ref shape (- (length shape) 2)) rows))
            (hs (rope-head-size rope))
            (src (tensor-data x))
            (out (with-dtype dtype (vec (* rows d) 0.0)))
@@ -238,7 +275,7 @@
       ;; ROTATE! writes R(sign * angle) v into DST for every pair.
       (define (rotate! dst v sign)
         (do ((t 0 (+ t 1))) ((= t rows))
-          (let-values (((cs sn) (get-frequencies rope (+ start-pos t))))
+          (let-values (((cs sn) (get-frequencies rope (+ start-pos (modulo t seq-len)))))
             (let ((off (* t d)))
               (do ((j 0 (+ j 2))) ((>= j d))
                 (let* ((i (quotient (modulo j hs) 2))
@@ -252,8 +289,8 @@
 
       (unless (zero? (modulo d hs))
         (error 'rope-rotate-rows "row width is not a multiple of the head size" d hs))
-      (unless (<= (+ start-pos rows) (rope-max-seq-len rope))
-        (error 'rope-rotate-rows "position exceeds RoPE table" (+ start-pos rows)))
+      (unless (<= (+ start-pos seq-len) (rope-max-seq-len rope))
+        (error 'rope-rotate-rows "position exceeds RoPE table" (+ start-pos seq-len)))
 
       (rotate! out src 1.0)
       (let ((result (make-base-tensor out shape dtype requires-grad?)))
@@ -454,6 +491,9 @@
      the dense layers wq, wk, wv, wo (d_model -> d_model), each with
      weight and, when USE-BIAS is true, bias.
 
+     A batch input (b, seq_len, d_model) is attended example by
+     example: positions attend only within their own example.
+
      layer-apply takes, besides training?:
        position:  absolute position of the first input row (default 0)
        kv-cache:  optional KV cache object; the keys and values of the
@@ -474,6 +514,25 @@
            (wv (proj 'wv))
            (wo (proj 'wo))
            (children (list wq wk wv wo)))
+
+      ;; The attention heads, before the output projection, of a batch
+      ;; INPUT (b, seq_len, d_model).  The projections and RoPE act on
+      ;; the whole batch; the attention itself runs on each example.
+      (define (batch-attention vars input position)
+        (let* ((shape (tensor-shape input))
+               (example-shape (cdr shape))
+               (q (child-output wq vars input))
+               (k (child-output wk vars input))
+               (v (child-output wv vars input))
+               (q-rot (if rope (rope-rotate-rows q rope position) q))
+               (k-rot (if rope (rope-rotate-rows k rope position) k))
+               (example (lambda (t b) (reshape (slice-tensor t b 1) example-shape))))
+          (stack-examples
+           (map (lambda (b)
+                  (multihead-attention-core (example q-rot b) (example k-rot b)
+                                            (example v b) n-heads causal?: causal?))
+                (iota (car shape))))))
+
       (object
        ((spec? self) #t)
        ((attention-spec? self) #t)
@@ -487,23 +546,29 @@
 
        ((layer-apply self vars input #!key (training? #f) (position 0)
                      (kv-cache #f) (layer-idx 0))
-        (let* ((q (child-output wq vars input))
-               (k (child-output wk vars input))
-               (v (child-output wv vars input))
-               (q-rot (if rope (rope-rotate-rows q rope position) q))
-               (k-rot (if rope (rope-rotate-rows k rope position) k)))
-          (let-values (((k-all v-all)
-                        (if kv-cache
-                            (let ((t (car (tensor-shape input))))
-                              (cache-kv-pair! kv-cache layer-idx k-rot v position)
-                              (let-values (((kc vc) (get-cached-kv kv-cache layer-idx
-                                                                   (+ position t -1))))
-                                (values (reshape kc (list (+ position t) d-model))
-                                        (reshape vc (list (+ position t) d-model)))))
-                            (values k-rot v))))
-            (values (child-output wo vars (multihead-attention-core q-rot k-all v-all n-heads
-                                                                    causal?: causal?))
-                    (vars-state vars)))))
+        (if (> (length (tensor-shape input)) 2)
+            (begin
+              (when kv-cache
+                (error 'attention "a KV cache needs a single (seq_len, d_model) input"))
+              (values (child-output wo vars (batch-attention vars input position))
+                      (vars-state vars)))
+            (let* ((q (child-output wq vars input))
+                   (k (child-output wk vars input))
+                   (v (child-output wv vars input))
+                   (q-rot (if rope (rope-rotate-rows q rope position) q))
+                   (k-rot (if rope (rope-rotate-rows k rope position) k)))
+              (let-values (((k-all v-all)
+                            (if kv-cache
+                                (let ((t (car (tensor-shape input))))
+                                  (cache-kv-pair! kv-cache layer-idx k-rot v position)
+                                  (let-values (((kc vc) (get-cached-kv kv-cache layer-idx
+                                                                       (+ position t -1))))
+                                    (values (reshape kc (list (+ position t) d-model))
+                                            (reshape vc (list (+ position t) d-model)))))
+                                (values k-rot v))))
+                (values (child-output wo vars (multihead-attention-core q-rot k-all v-all n-heads
+                                                                        causal?: causal?))
+                        (vars-state vars))))))
 
        ((layer-config self)
         `((type . attention)
@@ -587,7 +652,8 @@
                                        (name 'transformer-block))
     "Spec of one transformer block: self-attention A (make-attention-spec)
      and a SwiGLU feed-forward network F with hidden size D-FF, with
-     RMSNorms N1, N2.
+     RMSNorms N1, N2.  The input is (seq_len, d_model) or a batch
+     (b, seq_len, d_model).
 
      NORM-POSITION 'pre:   h = x + A(N1(x)),   y = h + F(N2(h))
      NORM-POSITION 'post:  h = N1(x + A(x)),   y = N2(h + F(h))

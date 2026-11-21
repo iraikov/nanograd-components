@@ -53,6 +53,11 @@
   ;;; Token Mixing
   ;;; ==================================================================
 
+  (define (swap-last-axes rank)
+    "The axis permutation of a tensor of RANK axes (at least 2) that
+     swaps the last two axes, for transpose-tensor."
+    (append (iota (- rank 2)) (list (- rank 1) (- rank 2))))
+
   (define-predicate token-mixing-spec?)
 
   (define (make-token-mixing-spec seq-len
@@ -68,6 +73,9 @@
      (seq-len, d) input, applied to every feature column.
 
        y = transpose(mlp(transpose(x)))
+
+     A batch (b, seq-len, d) is mixed example by example: the
+     transposes swap the last two axes.
 
      KIND selects the MLP: 'gelu-mlp (fc1, GELU, fc2) or 'swiglu (w1, w2,
      w3).  Its hidden size is HIDDEN-DIM when given, otherwise
@@ -88,9 +96,10 @@
         (layer-init mlp rng: rng))
 
        ((layer-apply self vars x #!key (training? #f))
-        (let-values (((y state) (layer-apply mlp vars (transpose-tensor x '(1 0))
-                                             training?: training?)))
-          (values (transpose-tensor y '(1 0)) state)))
+        (let ((swap (swap-last-axes (length (tensor-shape x)))))
+          (let-values (((y state) (layer-apply mlp vars (transpose-tensor x swap)
+                                               training?: training?)))
+            (values (transpose-tensor y swap) state))))
 
        ((layer-config self)
         `((type . token-mixing)
@@ -156,8 +165,9 @@
                                  (init 'uniform)
                                  (dtype 'f32)
                                  (name 'mixer-block))
-    "Spec of one MLP-Mixer block on a (SEQ-LEN, HIDDEN-DIM) input, with
-     token mixing T, channel mixing C and normalizations N1, N2.
+    "Spec of one MLP-Mixer block on a (SEQ-LEN, HIDDEN-DIM) input, or a
+     batch (b, SEQ-LEN, HIDDEN-DIM) of them, with token mixing T,
+     channel mixing C and normalizations N1, N2.
 
      NORM-POSITION 'pre (as in modern transformers):
        h = x + T(N1(x)),   y = h + C(N2(h))

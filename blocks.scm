@@ -216,6 +216,19 @@
            (list table)))
         result)))
 
+  (define (token-ids tokens)
+    "The token ids of TOKENS in row-major order and the shape they
+     form: a list of ids has shape (n), a list of b lists of n ids has
+     shape (b n), and a tensor has its own shape."
+    (cond ((tensor? tokens)
+           (values (tensor->list tokens) (tensor-shape tokens)))
+          ((and (pair? tokens) (list? (car tokens)))
+           (let ((n (length (car tokens))))
+             (unless (every (lambda (row) (= (length row) n)) tokens)
+               (error 'embedding "token lists of a batch differ in length"))
+             (values (concatenate tokens) (list (length tokens) n))))
+          (else (values tokens (list (length tokens))))))
+
   (define-predicate embedding-spec?)
 
   (define (make-embedding-spec vocab-size dim
@@ -230,8 +243,10 @@
      Parameter table (VOCAB-SIZE, DIM).  INIT selects its
      initialization: 'uniform, 0.02 (u - 1/2) as in nanograd-transformer,
      or 'lecun-normal, normal with deviation 1/sqrt(DIM) truncated at
-     two deviations.  The input is a list of token ids or a tensor of
-     ids; the output has shape (number of tokens, DIM)."
+     two deviations.  The input is a list of token ids, a list of
+     equally long lists of ids (a batch), or a tensor of ids.  The
+     output has the shape of the input followed by DIM: (n, DIM) for n
+     ids, (b, n, DIM) for b lists or a (b, n) tensor."
     (let ((name (->spec-name name)))
       (object
        ((spec? self) #t)
@@ -258,10 +273,13 @@
            '())))
 
        ((layer-apply self vars tokens #!key (training? #f))
-        (let* ((ids (if (tensor? tokens) (tensor->list tokens) tokens))
-               (rows (embedding-lookup (tree-ref (vars-params vars) '(table)) ids)))
-          (values (if (= scale 1.0) rows (scale-op rows scale))
-                  (vars-state vars))))
+        (let-values (((ids lead-shape) (token-ids tokens)))
+          (let* ((rows (embedding-lookup (tree-ref (vars-params vars) '(table)) ids))
+                 (shaped (if (= (length lead-shape) 1)
+                             rows
+                             (reshape rows (append lead-shape (list dim))))))
+            (values (if (= scale 1.0) shaped (scale-op shaped scale))
+                    (vars-state vars)))))
 
        ((layer-config self)
         `((type . embedding)
