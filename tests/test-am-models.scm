@@ -6,6 +6,10 @@
 ;; parameter updates, which equal the gradients, must agree.  The lazy
 ;; step goes through am-training-step/ssa, so this also checks the
 ;; compiled forward and backward programs.  All models use f64.
+;;
+;; The last group runs the lazy batch norm in a compiled function
+;; (make-am-function) whose extra outputs are the batch statistics, and
+;; keeps their running averages on the host.
 
 (import scheme
         (chicken base)
@@ -184,5 +188,50 @@
                       (iota 20))))
     (printf "  transformer losses: first ~A, last ~A~%" (car losses) (last losses))
     (test-assert "loss decreases over 20 replayed steps" (< (last losses) (* 0.9 (car losses))))))
+
+(test-group "batch-norm running statistics from a compiled function"
+  ;; The function returns a loss and, as extra outputs, the batch mean
+  ;; and biased variance per channel; the host keeps their running
+  ;; averages as the strict batch norm does.  With H = W = 1, the NHWC
+  ;; batch [N, 1, 1, C] and the NCHW batch [N, C, 1, 1] have one layout.
+  (let* ((N 5) (C 3) (momentum 0.1) (eps 1e-5)
+         (bn (make-am-batch-norm-nhwc C eps: eps dtype: 'f64))
+         (strict (make-batch-norm-2d C momentum: momentum epsilon: eps dtype: 'f64))
+         (f (make-am-function
+             (lambda (args)
+               (let* ((x (cdr (assq 'x args)))
+                      (y (am:var-reshape (lazy-tensor-morph-variable (forward bn x)) (list N C)))
+                      (x2 (am:var-reshape (lazy-tensor-morph-variable x) (list N C)))
+                      (mu (am:var-mean x2 '(0)))
+                      (d (am:var- x2 mu)))
+                 `((loss . ,(am:var-sum (am:var* y y)))
+                   (mean . ,(am:var-stop-gradient mu))
+                   (var . ,(am:var-stop-gradient (am:var-mean (am:var* d d) '(0)))))))
+             wrt: '(gamma beta) loss: 'loss trace-with-arguments?: #t))
+         (batch (lambda (k) (smooth-vector (* N C) (lambda (i) (+ (* 0.5 k) (sin (* 0.9 (+ i 1 (* 7 k)))))))))
+         (running-mean (make-list C 0.0))
+         (running-var (make-list C 1.0)))
+    (do ((k 0 (+ k 1))) ((= k 4))
+      (let ((data (batch k)))
+        (let-values (((o g) (am-function-call
+                             f `((x . ,(lazy-input data (list N 1 1 C)))
+                                 (gamma . ,(car (parameters bn))) (beta . ,(cadr (parameters bn)))))))
+          (let ((avg (lambda (old new) (map (lambda (a b) (+ (* (- 1.0 momentum) a) (* momentum b))) old new))))
+            (set! running-mean (avg running-mean (f64vector->list (tensor-data (cdr (assq 'mean o))))))
+            (set! running-var (avg running-var (f64vector->list (tensor-data (cdr (assq 'var o))))))))
+        (forward strict (make-tensor64 data (list N C 1 1)))))
+    ;; The strict layer in evaluation mode normalizes with its running
+    ;; statistics; so must the host's.
+    (set-eval-mode! strict)
+    (let* ((probe (smooth-vector (* N C) (lambda (i) (cos (* 0.4 i)))))
+           (strict-out (f64vector->list (tensor-data (forward strict (make-tensor64 probe (list N C 1 1))))))
+           (host-out (map (lambda (i)
+                            (let ((c (remainder i C)))
+                              (/ (- (f64vector-ref probe i) (list-ref running-mean c))
+                                 (sqrt (+ (list-ref running-var c) eps)))))
+                          (iota (* N C)))))
+      (test-assert "after four batches the running statistics equal the strict layer's"
+        (< (max-abs (map - strict-out host-out)) 1e-12)))
+    (test "one specialization" 1 (length (am-function-specializations f)))))
 
 (test-exit)
