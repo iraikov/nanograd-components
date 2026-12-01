@@ -76,6 +76,12 @@
    nanograd-spec
    nanograd-layer
    nanograd-blocks
+   (only array-morphisms-core make-morphism morph-from-list)
+   (only array-morphisms-basic-ops morph-exp morph-reduce morph+ morph- morph* morph/)
+   (only array-morphisms-structural-ops morph-transpose)
+   (only array-morphisms-blas-exec morph-matmul)
+   (prefix array-morphisms-grad am:)
+   (only nanograd-array-morphisms lazy-tensor-morph-variable get-or-make-lazy)
    )
 
   ;; Hygienic macro for dtype-based operation dispatch
@@ -97,6 +103,7 @@
   (define (slice-columns x start width)
     "Columns [START, START+WIDTH) of the matrix X (rows, cols).
      The gradient is scattered back into the same columns of X."
+    (require-strict-tensors 'slice-columns x)
     (let* ((dtype (tensor-dtype x))
            (shape (tensor-shape x))
            (rows (car shape))
@@ -128,6 +135,7 @@
   (define (concat-columns xs)
     "Concatenate matrices with equal row counts along the column axis.
      The gradient of each input is its column block of the output gradient."
+    (apply require-strict-tensors 'concat-columns xs)
     (let* ((x0 (car xs))
            (dtype (tensor-dtype x0))
            (rows (car (tensor-shape x0)))
@@ -167,6 +175,7 @@
     "Stack tensors of equal shape s along a new first axis, giving shape
      (length XS) followed by s.  The gradient of each input is its slice
      of the output gradient."
+    (apply require-strict-tensors 'stack-examples xs)
     (let* ((x0 (car xs))
            (dtype (tensor-dtype x0))
            (shape (tensor-shape x0))
@@ -263,6 +272,7 @@
      into heads of width (rope-head-size ROPE); inside a head the pair
      (x_2i, x_2i+1) is rotated by the angle for pair index i.  The
      backward pass applies the inverse rotation to the gradient."
+    (require-strict-tensors 'rope-rotate-rows x)
     (let* ((dtype (tensor-dtype x))
            (shape (tensor-shape x))
            (d (last shape))
@@ -403,6 +413,7 @@
        O_h = softmax(Q_h K_h^T / sqrt(hs) + M) V_h
      where M is the causal mask when CAUSAL? is true.  Returns the
      heads concatenated back into a (q_len, d) matrix."
+    (require-strict-tensors 'multihead-attention-core Q K V)
     (let* ((dtype (tensor-dtype Q))
            (q-len (car (tensor-shape Q)))
            (kv-len (car (tensor-shape K)))
@@ -450,6 +461,106 @@
                                          (reshape V (list kv-len d))
                                          n-heads causal?: causal?)
                q-shape)))
+
+  ;;; ==================================================================
+  ;;; Lazy attention
+  ;;;
+  ;;; Self-attention on lazy tensors (nanograd-array-morphisms), built as
+  ;;; one array-morphisms graph: the heads of a batch are regrouped into
+  ;;; (b * n_heads, seq_len, head_size) and one head's attention is
+  ;;; lifted over that first axis, so all heads of all examples are
+  ;;; computed together.  RoPE and the causal mask enter as constants.
+  ;;; The gradients of the lifted part are derived from the program by
+  ;;; the compiled functions of nanograd-array-morphisms (make-am-function).
+  ;;; ==================================================================
+
+  (define (typed-ref v dtype i)
+    (case dtype ((f32) (f32vector-ref v i)) ((f64) (f64vector-ref v i))))
+
+  (define (constant-matrix rows cols dtype f)
+    "A (ROWS, COLS) constant of DTYPE whose element (r, c) is (F r c)."
+    (let ((data (with-dtype dtype (vec (* rows cols) 0.0))))
+      (do ((r 0 (+ r 1))) ((= r rows))
+        (do ((c 0 (+ c 1))) ((= c cols))
+          (with-dtype dtype (elt-set! data (+ (* r cols) c) (exact->inexact (f r c))))))
+      (make-morphism data (list rows cols) dtype)))
+
+  (define (rope-cos-sin rope seq-len d start-pos dtype)
+    "(values C S), (SEQ-LEN, D) constants: at row t and column j, the
+     cosine and sine of the RoPE angle for position START-POS + t and pair
+     index (j mod head_size) / 2, read from the tables of ROPE."
+    (let* ((hs (rope-head-size rope))
+           (freqs (list->vector
+                   (map (lambda (t)
+                          (let-values (((cs sn) (get-frequencies rope (+ start-pos t))))
+                            (cons cs sn)))
+                        (iota seq-len))))
+           (pair (lambda (c) (quotient (modulo c hs) 2))))
+      (unless (<= (+ start-pos seq-len) (rope-max-seq-len rope))
+        (error 'attention "position exceeds RoPE table" (+ start-pos seq-len)))
+      (values (constant-matrix seq-len d dtype
+                               (lambda (t c) (typed-ref (car (vector-ref freqs t)) dtype (pair c))))
+              (constant-matrix seq-len d dtype
+                               (lambda (t c) (typed-ref (cdr (vector-ref freqs t)) dtype (pair c)))))))
+
+  (define (rope-pair-swap d dtype)
+    "P (D, D) with (x P)_2i = -x_2i+1 and (x P)_2i+1 = x_2i, so that the
+     RoPE rotation of a row x is x C + (x P) S."
+    (constant-matrix d d dtype
+                     (lambda (r c)
+                       (cond ((and (even? c) (= r (+ c 1))) -1.0)
+                             ((and (odd? c) (= r (- c 1))) 1.0)
+                             (else 0.0)))))
+
+  (define (softmax-rows-morph s)
+    "Softmax over the last axis of the 2-D morphism S, with the row
+     maximum subtracted first; the gradient passes nothing through the
+     maximum, which leaves it unchanged since softmax is invariant under a
+     shift of each row."
+    (let* ((m (morph-reduce 'max s '(1) #t))
+           (e (morph-exp (morph- s m))))
+      (morph/ e (morph-reduce 'sum e '(1) #t))))
+
+  (define (lazy-multihead-attention q k v n-heads rope position causal?)
+    "Multi-head attention on the lazy tensors Q, K, V of shape (b,
+     seq_len, d): per example and head h (columns [h hs, (h+1) hs)),
+       O_h = softmax(rope(Q_h) rope(K_h)^T / sqrt(hs) + M) V_h,
+     with RoPE when ROPE is a table (rows at positions POSITION + t) and M
+     the causal mask when CAUSAL? is true.  Returns the heads
+     concatenated back into a lazy (b, seq_len, d) tensor."
+    (let* ((shape (tensor-shape q))
+           (b (car shape))
+           (l (cadr shape))
+           (d (caddr shape))
+           (dtype (tensor-dtype q))
+           (hs (quotient d n-heads))
+           (scale (morph-from-list (list (/ 1.0 (sqrt (exact->inexact hs)))) '(1) dtype))
+           (rotate
+            (if rope
+                (let-values (((C S) (rope-cos-sin rope l d position dtype)))
+                  (let ((c (am:make-var C #f))
+                        (s (am:make-var S #f))
+                        (p (am:make-var (rope-pair-swap d dtype) #f)))
+                    (lambda (x)
+                      (am:var+ (am:var* x c)
+                               (am:var* (am:var-reshape (am:var-matmul (am:var-reshape x (list (* b l) d)) p)
+                                                        (list b l d))
+                                        s)))))
+                (lambda (x) x)))
+           (heads (lambda (x)
+                    (am:var-reshape (am:var-transpose (am:var-reshape x (list b l n-heads hs)) '(0 2 1 3))
+                                    (list (* b n-heads) l hs))))
+           (mask (and causal? (make-morphism (tensor-data (causal-mask l l dtype)) (list l l) dtype)))
+           (head (lambda (qh kh vh)
+                   (let ((scores (morph* (morph-matmul qh (morph-transpose kh '(1 0))) scale)))
+                     (morph-matmul (softmax-rows-morph (if mask (morph+ scores mask) scores)) vh))))
+           (o (am:var-lift head 2
+                           (heads (rotate (lazy-tensor-morph-variable q)))
+                           (heads (rotate (lazy-tensor-morph-variable k)))
+                           (heads (lazy-tensor-morph-variable v)))))
+      (get-or-make-lazy
+       (am:var-reshape (am:var-transpose (am:var-reshape o (list b n-heads l hs)) '(0 2 1 3))
+                       (list b l d)))))
 
   ;;; ==================================================================
   ;;; Multi-Head Self-Attention with RoPE
@@ -546,12 +657,25 @@
 
        ((layer-apply self vars input #!key (training? #f) (position 0)
                      (kv-cache #f) (layer-idx 0))
-        (if (> (length (tensor-shape input)) 2)
-            (begin
-              (when kv-cache
-                (error 'attention "a KV cache needs a single (seq_len, d_model) input"))
-              (values (child-output wo vars (batch-attention vars input position))
-                      (vars-state vars)))
+        (cond
+         ((lazy-tensor? input)
+          (when kv-cache
+            (error 'attention "a KV cache needs strict tensors"))
+          (let* ((shape (tensor-shape input))
+                 (batch (if (> (length shape) 2) input (reshape input (cons 1 shape))))
+                 (heads (lazy-multihead-attention (child-output wq vars batch)
+                                                  (child-output wk vars batch)
+                                                  (child-output wv vars batch)
+                                                  n-heads rope position causal?))
+                 (y (child-output wo vars heads)))
+            (values (if (> (length shape) 2) y (reshape y shape))
+                    (vars-state vars))))
+         ((> (length (tensor-shape input)) 2)
+          (when kv-cache
+            (error 'attention "a KV cache needs a single (seq_len, d_model) input"))
+          (values (child-output wo vars (batch-attention vars input position))
+                  (vars-state vars)))
+         (else
             (let* ((q (child-output wq vars input))
                    (k (child-output wk vars input))
                    (v (child-output wv vars input))
@@ -568,7 +692,7 @@
                                 (values k-rot v))))
                 (values (child-output wo vars (multihead-attention-core q-rot k-all v-all n-heads
                                                                         causal?: causal?))
-                        (vars-state vars))))))
+                        (vars-state vars)))))))
 
        ((layer-config self)
         `((type . attention)

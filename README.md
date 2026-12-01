@@ -45,6 +45,36 @@ therefore move weights from a strict model to a lazy one.
 - `am-half-mse-loss`;
 - parameter copying and counting.
 
+### Specs on lazy tensors
+
+The layer specs (`make-rmsnorm-spec`, `make-layer-norm-spec`,
+`make-embedding-spec`, `make-mixer-mlp-spec`, `make-swiglu-spec`,
+`make-token-mixing-spec`, `make-channel-mixing-spec`,
+`make-mixer-block-spec`, `make-attention-spec` and
+`make-transformer-block-spec`) also run on lazy tensors.  Give
+`layer-apply` a lazy input and the lazy variable tree of `vars->lazy`, or,
+inside a function from `make-am-function`, the tree argument the function
+receives.  The spec then builds an array-morphisms graph with its own
+definition, and the compiled function computes the outputs and parameter
+gradients of the strict spec, equal up to rounding.  This works for every
+option, on (seq_len, d) and (batch, seq_len, d) inputs.
+
+- Most specs need nothing of their own: the nanograd operations they call
+  (`add`, `mul`, `dense-forward`, `rmsnorm`, the activations, ...)
+  dispatch on lazy tensors (see the nanograd documentation, "Lazy tensors
+  in the operations of nanograd-autograd and nanograd-layer").
+- The embedding takes a lazy tensor of token ids and gathers the rows of
+  its table (`var-gather`); the gradient adds each output row into its
+  table row.
+- Attention regroups the heads of a batch into one array and lifts one
+  head's attention over it.  RoPE tables and the causal mask enter as
+  constants.  A KV cache needs strict tensors.
+
+Helpers that read tensor data directly and have no lazy version
+(`slice-columns`, `concat-columns`, `stack-examples`, `rope-rotate-rows`,
+`multihead-attention-core`, `embedding-lookup`) signal an error on a lazy
+tensor instead of realizing it.
+
 ### Transformer
 
 The architecture follows LLAMA2:
@@ -259,6 +289,11 @@ are:
 
 - `test-gradcheck`: finite-difference gradient checks of the three strict
   models, and a check of the KV cache.
+- `test-lazy-specs`: every spec on lazy tensors inside a compiled
+  function, against the strict spec, with each option on (seq_len, d) and
+  (batch, seq_len, d).  The checks cover outputs and parameter gradients,
+  to 1e-10 in f64, and a TRM-shaped body (embedding, two mixer blocks,
+  dense head).
 - `test-am-models`: each lazy model against its strict model. Weights are
   copied, then each model takes one SGD step on the same batch. The
   losses and the gradients must agree to 1e-12 in f64.

@@ -39,6 +39,8 @@
    nanograd-autograd
    nanograd-spec
    nanograd-layer
+   (prefix array-morphisms-grad am:)
+   (only nanograd-array-morphisms lazy-operand-var lazy-tensor-morph-variable get-or-make-lazy)
    )
 
   (include "with-dtype.scm")
@@ -180,6 +182,7 @@
     "Rows of TABLE (vocab, d) selected by the token ids in TOKENS.
      Returns a (length TOKENS, d) tensor.  The backward pass adds each
      output row gradient into the table row it was copied from."
+    (require-strict-tensors 'embedding-lookup table)
     (let* ((dtype (tensor-dtype table))
            (d (cadr (tensor-shape table)))
            (vocab (car (tensor-shape table)))
@@ -246,7 +249,11 @@
      two deviations.  The input is a list of token ids, a list of
      equally long lists of ids (a batch), or a tensor of ids.  The
      output has the shape of the input followed by DIM: (n, DIM) for n
-     ids, (b, n, DIM) for b lists or a (b, n) tensor."
+     ids, (b, n, DIM) for b lists or a (b, n) tensor.
+
+     For a lazy tensor of ids the rows are gathered lazily (a gather of
+     the table, whose gradient adds each output row into the table row it
+     came from), with a lazy table or a strict one without gradients."
     (let ((name (->spec-name name)))
       (object
        ((spec? self) #t)
@@ -273,13 +280,19 @@
            '())))
 
        ((layer-apply self vars tokens #!key (training? #f))
-        (let-values (((ids lead-shape) (token-ids tokens)))
-          (let* ((rows (embedding-lookup (tree-ref (vars-params vars) '(table)) ids))
-                 (shaped (if (= (length lead-shape) 1)
-                             rows
-                             (reshape rows (append lead-shape (list dim))))))
-            (values (if (= scale 1.0) shaped (scale-op shaped scale))
-                    (vars-state vars)))))
+        (if (lazy-tensor? tokens)
+            (let* ((table (lazy-operand-var 'embedding (tree-ref (vars-params vars) '(table))))
+                   (rows (get-or-make-lazy
+                          (am:var-gather table (lazy-tensor-morph-variable tokens) axis: 0))))
+              (values (if (= scale 1.0) rows (scale-op rows scale))
+                      (vars-state vars)))
+            (let-values (((ids lead-shape) (token-ids tokens)))
+              (let* ((rows (embedding-lookup (tree-ref (vars-params vars) '(table)) ids))
+                     (shaped (if (= (length lead-shape) 1)
+                                 rows
+                                 (reshape rows (append lead-shape (list dim))))))
+                (values (if (= scale 1.0) shaped (scale-op shaped scale))
+                        (vars-state vars))))))
 
        ((layer-config self)
         `((type . embedding)
