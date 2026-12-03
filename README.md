@@ -88,7 +88,11 @@ Attention is causal by default.
 
 - **Strict** (`make-transformer`): processes one sequence at a time as a
   `(seq_len, d_model)` matrix. A KV cache (`make-kv-cache`) supports
-  incremental generation.
+  incremental generation. The attention spec also takes a batch
+  `(batch, seq_len, d_model)`: all examples and heads are regrouped into
+  `(batch * n_heads, seq_len, head_size)` and attended in one step with
+  batched matrix products (`batched-matmul` of nanograd), each position
+  attending only within its own example.
 - **Lazy** (`make-am-transformer`): processes a batch of B sequences of
   length T as one `[B*T, vocab]` matrix of one-hot rows. A block-diagonal
   causal mask keeps the sequences separate. The lazy model has no KV

@@ -515,6 +515,20 @@
                  (< (batch-difference spec vars examples) 1e-12))
     (test-assert "transformer block on a batch: finite differences (f64)"
                  (< (gradient-error spec vars (stack-examples examples)) gradcheck-tol))
+    (let* ((causal (make-attention-spec 8 4 rope: (make-rope-embedding 8 2 dtype: 'f64)
+                                        causal?: #t dtype: 'f64))
+           (cvars (layer-init causal rng: (make-rng 24)))
+           (three (list (make-input '(5 8) dtype: 'f64) (make-input '(5 8) dtype: 'f64)
+                        (make-input '(5 8) dtype: 'f64))))
+      (test-assert "causal attention with RoPE and 4 heads: batch = examples"
+                   (< (batch-difference causal cvars three) 1e-12))
+      (test-assert "causal attention on a batch: finite differences (f64)"
+                   (< (gradient-error causal cvars (stack-examples three)) gradcheck-tol)))
+    (let* ((plain (make-attention-spec 6 3 use-bias: #f dtype: 'f64))
+           (pvars (layer-init plain rng: (make-rng 25)))
+           (two (list (make-input '(4 6) dtype: 'f64) (make-input '(4 6) dtype: 'f64))))
+      (test-assert "attention without RoPE or mask, 3 heads: batch = examples"
+                   (< (batch-difference plain pvars two) 1e-12)))
     (test-assert "attention with a KV cache rejects a batch"
                  (raises? (lambda ()
                             (apply-output (make-attention-spec 4 2 dtype: 'f64)

@@ -405,6 +405,16 @@
           (with-dtype dtype (elt-set! m (+ (* i kv-len) j) -1e9))))
       (make-constant-tensor m (list q-len kv-len) dtype)))
 
+  (define (repeated-causal-mask count len dtype)
+    "COUNT copies of the causal mask (LEN, LEN) of a sequence attending
+     to itself, as a constant (COUNT, LEN, LEN)."
+    (let* ((one (tensor-data (causal-mask len len dtype)))
+           (size (* len len))
+           (m (with-dtype dtype (vec (* count size) 0.0))))
+      (do ((i 0 (+ i 1))) ((= i count))
+        (with-dtype dtype (copy-to m one Yoffset: (* i size) size: size)))
+      (make-constant-tensor m (list count len len) dtype)))
+
   (define (multihead-attention-core Q K V n-heads #!key (causal? #f))
     "Multi-head attention on matrices.
 
@@ -602,8 +612,9 @@
      the dense layers wq, wk, wv, wo (d_model -> d_model), each with
      weight and, when USE-BIAS is true, bias.
 
-     A batch input (b, seq_len, d_model) is attended example by
-     example: positions attend only within their own example.
+     A batch input (b, seq_len, d_model) is attended in one step for all
+     examples and heads (batched matrix products); positions attend only
+     within their own example.
 
      layer-apply takes, besides training?:
        position:  absolute position of the first input row (default 0)
@@ -627,22 +638,36 @@
            (children (list wq wk wv wo)))
 
       ;; The attention heads, before the output projection, of a batch
-      ;; INPUT (b, seq_len, d_model).  The projections and RoPE act on
-      ;; the whole batch; the attention itself runs on each example.
+      ;; INPUT (b, seq_len, d_model), all examples and heads at once: the
+      ;; projections are regrouped into (b * n_heads, seq_len, head_size),
+      ;; the scores and the weighted values are batched matrix products,
+      ;; and the softmax runs over the rows of all score matrices.
+      ;; Positions attend only within their own example.
       (define (batch-attention vars input position)
         (let* ((shape (tensor-shape input))
-               (example-shape (cdr shape))
+               (b (car shape))
+               (l (cadr shape))
+               (hs (quotient d-model n-heads))
+               (bh (* b n-heads))
                (q (child-output wq vars input))
                (k (child-output wk vars input))
                (v (child-output wv vars input))
                (q-rot (if rope (rope-rotate-rows q rope position) q))
                (k-rot (if rope (rope-rotate-rows k rope position) k))
-               (example (lambda (t b) (reshape (slice-tensor t b 1) example-shape))))
-          (stack-examples
-           (map (lambda (b)
-                  (multihead-attention-core (example q-rot b) (example k-rot b)
-                                            (example v b) n-heads causal?: causal?))
-                (iota (car shape))))))
+               (heads (lambda (t)
+                        (reshape (transpose-tensor (reshape t (list b l n-heads hs)) '(0 2 1 3))
+                                 (list bh l hs))))
+               (scores (scale-op (batched-matmul (heads q-rot)
+                                                 (transpose-tensor (heads k-rot) '(0 2 1)))
+                                 (/ 1.0 (sqrt (exact->inexact hs)))))
+               (masked (if causal?
+                           (add scores (repeated-causal-mask bh l (tensor-dtype input)))
+                           scores))
+               (probs (reshape (softmax (reshape masked (list (* bh l) l)) axis: -1)
+                               (list bh l l)))
+               (o (batched-matmul probs (heads v))))
+          (reshape (transpose-tensor (reshape o (list b n-heads l hs)) '(0 2 1 3))
+                   (list b l d-model))))
 
       (object
        ((spec? self) #t)
