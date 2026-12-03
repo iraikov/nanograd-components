@@ -33,6 +33,10 @@
    kv-cache-length
    clear-cache!
 
+   ;; Specs
+   make-attention-spec attention-spec?
+   make-transformer-block-spec transformer-block-spec?
+
    ;; Attention
    make-multihead-attention
    multihead-attention?
@@ -44,6 +48,7 @@
    embedding-lookup
    slice-columns
    concat-columns
+   stack-examples
 
    ;; Feed-Forward Network
    make-ffn-block
@@ -68,7 +73,15 @@
    yasos
    blas
    nanograd-autograd
+   nanograd-spec
    nanograd-layer
+   nanograd-blocks
+   (only array-morphisms-core make-morphism morph-from-list)
+   (only array-morphisms-basic-ops morph-exp morph-reduce morph+ morph- morph* morph/)
+   (only array-morphisms-structural-ops morph-transpose)
+   (only array-morphisms-blas-exec morph-matmul)
+   (prefix array-morphisms-grad am:)
+   (only nanograd-array-morphisms lazy-tensor-morph-variable get-or-make-lazy)
    )
 
   ;; Hygienic macro for dtype-based operation dispatch
@@ -87,13 +100,10 @@
       ((f32) (make-tensor32 (make-f32vector n 1.0) (list n)))
       ((f64) (make-tensor64 (make-f64vector n 1.0) (list n)))))
 
-  (define (token->index t)
-    "Token ids may arrive as flonums (from tensor->list)."
-    (if (exact? t) t (inexact->exact (round t))))
-
   (define (slice-columns x start width)
     "Columns [START, START+WIDTH) of the matrix X (rows, cols).
      The gradient is scattered back into the same columns of X."
+    (require-strict-tensors 'slice-columns x)
     (let* ((dtype (tensor-dtype x))
            (shape (tensor-shape x))
            (rows (car shape))
@@ -125,6 +135,7 @@
   (define (concat-columns xs)
     "Concatenate matrices with equal row counts along the column axis.
      The gradient of each input is its column block of the output gradient."
+    (apply require-strict-tensors 'concat-columns xs)
     (let* ((x0 (car xs))
            (dtype (tensor-dtype x0))
            (rows (car (tensor-shape x0)))
@@ -160,45 +171,43 @@
            xs))
         result)))
 
-  (define (embedding-lookup table tokens)
-    "Rows of TABLE (vocab, d) selected by the token ids in TOKENS.
-     Returns a (length TOKENS, d) tensor.  The backward pass adds each
-     output row gradient into the table row it was copied from."
-    (let* ((dtype (tensor-dtype table))
-           (d (cadr (tensor-shape table)))
-           (vocab (car (tensor-shape table)))
-           (ids (map token->index tokens))
-           (n (length ids))
-           (src (tensor-data table))
-           (out (with-dtype dtype (vec (* n d) 0.0)))
-           (requires-grad? (tensor-requires-grad? table)))
-      (let loop ((ids ids) (i 0))
-        (unless (null? ids)
-          (let ((t (car ids)))
-            (unless (and (>= t 0) (< t vocab))
-              (error 'embedding-lookup "token id out of range" t vocab))
-            (with-dtype dtype
-              (copy-to out src Xoffset: (* t d) Yoffset: (* i d) size: d))
-            (loop (cdr ids) (+ i 1)))))
-      (let ((result (make-base-tensor out (list n d) dtype requires-grad?)))
+  (define (stack-examples xs)
+    "Stack tensors of equal shape s along a new first axis, giving shape
+     (length XS) followed by s.  The gradient of each input is its slice
+     of the output gradient."
+    (apply require-strict-tensors 'stack-examples xs)
+    (let* ((x0 (car xs))
+           (dtype (tensor-dtype x0))
+           (shape (tensor-shape x0))
+           (size (apply * shape))
+           (count (length xs))
+           (out (with-dtype dtype (vec (* count size) 0.0)))
+           (requires-grad? (any tensor-requires-grad? xs)))
+      (let loop ((xs xs) (i 0))
+        (unless (null? xs)
+          (with-dtype dtype
+            (copy-to out (tensor-data (car xs)) Yoffset: (* i size) size: size))
+          (loop (cdr xs) (+ i 1))))
+      (let ((result (make-base-tensor out (cons count shape) dtype requires-grad?)))
         (when requires-grad?
           (set-backward-fn!
            result
            (lambda ()
-             (let ((g (tensor-grad result))
-                   (gt (with-dtype dtype (vec (* vocab d) 0.0))))
-               (let loop ((ids ids) (i 0))
-                 (unless (null? ids)
-                   (let ((t (car ids)))
-                     (do ((j 0 (+ j 1))) ((= j d))
-                       (with-dtype dtype
-                         (elt-set! gt (+ (* t d) j)
-                                   (+ (elt-ref gt (+ (* t d) j))
-                                      (elt-ref g (+ (* i d) j)))))))
-                   (loop (cdr ids) (+ i 1))))
-               (add-to-grad! table gt)))
-           (list table)))
+             (let ((g (tensor-grad result)))
+               (let loop ((xs xs) (i 0))
+                 (unless (null? xs)
+                   (let ((x (car xs)))
+                     (when (tensor-requires-grad? x)
+                       (let ((gx (with-dtype dtype (vec size 0.0))))
+                         (with-dtype dtype
+                           (copy-to gx g Xoffset: (* i size) size: size))
+                         (add-to-grad! x gx))))
+                   (loop (cdr xs) (+ i 1))))))
+           xs))
         result)))
+
+  ;; embedding-lookup is defined in nanograd-blocks and re-exported
+  ;; from this module.
 
   ;;; ==================================================================
   ;;; RoPE (Rotary Position Embedding)
@@ -208,6 +217,7 @@
   (define-operation (get-frequencies rope pos))
   (define-operation (rope-head-size rope))
   (define-operation (rope-max-seq-len rope))
+  (define-operation (rope-base rope))
 
   (define (make-rope-embedding max-seq-len head-size #!key (base 10000.0) (dtype 'f32))
     "Create a RoPE lookup table.
@@ -239,6 +249,7 @@
        ((layer? self) #t)
        ((rope-head-size self) head-size)
        ((rope-max-seq-len self) max-seq-len)
+       ((rope-base self) base)
 
        ;; Cos/sin vectors (length head_size/2) for one position
        ((get-frequencies self pos)
@@ -254,16 +265,19 @@
        ((zero-grad-layer! self) (void)))))
 
   (define (rope-rotate-rows x rope start-pos)
-    "Rotate the rows of X (seq_len, d) with RoPE.
+    "Rotate the rows of X (seq_len, d), or of each example of a batch X
+     (b, seq_len, d), with RoPE.
 
-     Row t is taken to sit at position START-POS + t.  Each row is split
+     Row t of a sequence is taken to sit at position START-POS + t.  Each row is split
      into heads of width (rope-head-size ROPE); inside a head the pair
      (x_2i, x_2i+1) is rotated by the angle for pair index i.  The
      backward pass applies the inverse rotation to the gradient."
+    (require-strict-tensors 'rope-rotate-rows x)
     (let* ((dtype (tensor-dtype x))
            (shape (tensor-shape x))
-           (rows (car shape))
-           (d (cadr shape))
+           (d (last shape))
+           (rows (quotient (apply * shape) d))
+           (seq-len (if (> (length shape) 2) (list-ref shape (- (length shape) 2)) rows))
            (hs (rope-head-size rope))
            (src (tensor-data x))
            (out (with-dtype dtype (vec (* rows d) 0.0)))
@@ -271,7 +285,7 @@
       ;; ROTATE! writes R(sign * angle) v into DST for every pair.
       (define (rotate! dst v sign)
         (do ((t 0 (+ t 1))) ((= t rows))
-          (let-values (((cs sn) (get-frequencies rope (+ start-pos t))))
+          (let-values (((cs sn) (get-frequencies rope (+ start-pos (modulo t seq-len)))))
             (let ((off (* t d)))
               (do ((j 0 (+ j 2))) ((>= j d))
                 (let* ((i (quotient (modulo j hs) 2))
@@ -285,8 +299,8 @@
 
       (unless (zero? (modulo d hs))
         (error 'rope-rotate-rows "row width is not a multiple of the head size" d hs))
-      (unless (<= (+ start-pos rows) (rope-max-seq-len rope))
-        (error 'rope-rotate-rows "position exceeds RoPE table" (+ start-pos rows)))
+      (unless (<= (+ start-pos seq-len) (rope-max-seq-len rope))
+        (error 'rope-rotate-rows "position exceeds RoPE table" (+ start-pos seq-len)))
 
       (rotate! out src 1.0)
       (let ((result (make-base-tensor out shape dtype requires-grad?)))
@@ -391,6 +405,16 @@
           (with-dtype dtype (elt-set! m (+ (* i kv-len) j) -1e9))))
       (make-constant-tensor m (list q-len kv-len) dtype)))
 
+  (define (repeated-causal-mask count len dtype)
+    "COUNT copies of the causal mask (LEN, LEN) of a sequence attending
+     to itself, as a constant (COUNT, LEN, LEN)."
+    (let* ((one (tensor-data (causal-mask len len dtype)))
+           (size (* len len))
+           (m (with-dtype dtype (vec (* count size) 0.0))))
+      (do ((i 0 (+ i 1))) ((= i count))
+        (with-dtype dtype (copy-to m one Yoffset: (* i size) size: size)))
+      (make-constant-tensor m (list count len len) dtype)))
+
   (define (multihead-attention-core Q K V n-heads #!key (causal? #f))
     "Multi-head attention on matrices.
 
@@ -399,6 +423,7 @@
        O_h = softmax(Q_h K_h^T / sqrt(hs) + M) V_h
      where M is the causal mask when CAUSAL? is true.  Returns the
      heads concatenated back into a (q_len, d) matrix."
+    (require-strict-tensors 'multihead-attention-core Q K V)
     (let* ((dtype (tensor-dtype Q))
            (q-len (car (tensor-shape Q)))
            (kv-len (car (tensor-shape K)))
@@ -448,8 +473,273 @@
                q-shape)))
 
   ;;; ==================================================================
+  ;;; Lazy attention
+  ;;;
+  ;;; Self-attention on lazy tensors (nanograd-array-morphisms), built as
+  ;;; one array-morphisms graph: the heads of a batch are regrouped into
+  ;;; (b * n_heads, seq_len, head_size) and one head's attention is
+  ;;; lifted over that first axis, so all heads of all examples are
+  ;;; computed together.  RoPE and the causal mask enter as constants.
+  ;;; The gradients of the lifted part are derived from the program by
+  ;;; the compiled functions of nanograd-array-morphisms (make-am-function).
+  ;;; ==================================================================
+
+  (define (typed-ref v dtype i)
+    (case dtype ((f32) (f32vector-ref v i)) ((f64) (f64vector-ref v i))))
+
+  (define (constant-matrix rows cols dtype f)
+    "A (ROWS, COLS) constant of DTYPE whose element (r, c) is (F r c)."
+    (let ((data (with-dtype dtype (vec (* rows cols) 0.0))))
+      (do ((r 0 (+ r 1))) ((= r rows))
+        (do ((c 0 (+ c 1))) ((= c cols))
+          (with-dtype dtype (elt-set! data (+ (* r cols) c) (exact->inexact (f r c))))))
+      (make-morphism data (list rows cols) dtype)))
+
+  (define (rope-cos-sin rope seq-len d start-pos dtype)
+    "(values C S), (SEQ-LEN, D) constants: at row t and column j, the
+     cosine and sine of the RoPE angle for position START-POS + t and pair
+     index (j mod head_size) / 2, read from the tables of ROPE."
+    (let* ((hs (rope-head-size rope))
+           (freqs (list->vector
+                   (map (lambda (t)
+                          (let-values (((cs sn) (get-frequencies rope (+ start-pos t))))
+                            (cons cs sn)))
+                        (iota seq-len))))
+           (pair (lambda (c) (quotient (modulo c hs) 2))))
+      (unless (<= (+ start-pos seq-len) (rope-max-seq-len rope))
+        (error 'attention "position exceeds RoPE table" (+ start-pos seq-len)))
+      (values (constant-matrix seq-len d dtype
+                               (lambda (t c) (typed-ref (car (vector-ref freqs t)) dtype (pair c))))
+              (constant-matrix seq-len d dtype
+                               (lambda (t c) (typed-ref (cdr (vector-ref freqs t)) dtype (pair c)))))))
+
+  (define (rope-pair-swap d dtype)
+    "P (D, D) with (x P)_2i = -x_2i+1 and (x P)_2i+1 = x_2i, so that the
+     RoPE rotation of a row x is x C + (x P) S."
+    (constant-matrix d d dtype
+                     (lambda (r c)
+                       (cond ((and (even? c) (= r (+ c 1))) -1.0)
+                             ((and (odd? c) (= r (- c 1))) 1.0)
+                             (else 0.0)))))
+
+  (define (softmax-rows-morph s)
+    "Softmax over the last axis of the 2-D morphism S, with the row
+     maximum subtracted first; the gradient passes nothing through the
+     maximum, which leaves it unchanged since softmax is invariant under a
+     shift of each row."
+    (let* ((m (morph-reduce 'max s '(1) #t))
+           (e (morph-exp (morph- s m))))
+      (morph/ e (morph-reduce 'sum e '(1) #t))))
+
+  (define (lazy-multihead-attention q k v n-heads rope position causal?)
+    "Multi-head attention on the lazy tensors Q, K, V of shape (b,
+     seq_len, d): per example and head h (columns [h hs, (h+1) hs)),
+       O_h = softmax(rope(Q_h) rope(K_h)^T / sqrt(hs) + M) V_h,
+     with RoPE when ROPE is a table (rows at positions POSITION + t) and M
+     the causal mask when CAUSAL? is true.  Returns the heads
+     concatenated back into a lazy (b, seq_len, d) tensor."
+    (let* ((shape (tensor-shape q))
+           (b (car shape))
+           (l (cadr shape))
+           (d (caddr shape))
+           (dtype (tensor-dtype q))
+           (hs (quotient d n-heads))
+           (scale (morph-from-list (list (/ 1.0 (sqrt (exact->inexact hs)))) '(1) dtype))
+           (rotate
+            (if rope
+                (let-values (((C S) (rope-cos-sin rope l d position dtype)))
+                  (let ((c (am:make-var C #f))
+                        (s (am:make-var S #f))
+                        (p (am:make-var (rope-pair-swap d dtype) #f)))
+                    (lambda (x)
+                      (am:var+ (am:var* x c)
+                               (am:var* (am:var-reshape (am:var-matmul (am:var-reshape x (list (* b l) d)) p)
+                                                        (list b l d))
+                                        s)))))
+                (lambda (x) x)))
+           (heads (lambda (x)
+                    (am:var-reshape (am:var-transpose (am:var-reshape x (list b l n-heads hs)) '(0 2 1 3))
+                                    (list (* b n-heads) l hs))))
+           (mask (and causal? (make-morphism (tensor-data (causal-mask l l dtype)) (list l l) dtype)))
+           (head (lambda (qh kh vh)
+                   (let ((scores (morph* (morph-matmul qh (morph-transpose kh '(1 0))) scale)))
+                     (morph-matmul (softmax-rows-morph (if mask (morph+ scores mask) scores)) vh))))
+           (o (am:var-lift head 2
+                           (heads (rotate (lazy-tensor-morph-variable q)))
+                           (heads (rotate (lazy-tensor-morph-variable k)))
+                           (heads (lazy-tensor-morph-variable v)))))
+      (get-or-make-lazy
+       (am:var-reshape (am:var-transpose (am:var-reshape o (list b n-heads l hs)) '(0 2 1 3))
+                       (list b l d)))))
+
+  ;;; ==================================================================
   ;;; Multi-Head Self-Attention with RoPE
   ;;; ==================================================================
+
+  ;; Output of the stateless child spec CHILD of a composite with
+  ;; variables VARS.
+  (define (child-output child vars x)
+    (let-values (((y state) (layer-apply child (child-vars vars (spec-name child)) x)))
+      y))
+
+  (define (rope->config rope)
+    (and rope
+         `((max-seq-len . ,(rope-max-seq-len rope))
+           (head-size . ,(rope-head-size rope))
+           (base . ,(rope-base rope)))))
+
+  (define (config->rope c dtype)
+    (and c
+         (make-rope-embedding (config-ref c 'max-seq-len) (config-ref c 'head-size)
+                              base: (config-ref c 'base) dtype: dtype)))
+
+  (define-predicate attention-spec?)
+
+  (define (make-attention-spec d-model n-heads
+                               #!key
+                               (rope #f)
+                               (causal? #f)
+                               (use-bias #t)
+                               (init 'uniform)
+                               (dtype 'f32)
+                               (name 'attention))
+    "Spec of multi-head self-attention with optional RoPE and causal
+     masking, on a (seq_len, d_model) input:
+       y = wo(attention(rope(wq x), rope(wk x), wv x))
+     with N-HEADS heads of width d_model / n_heads.
+
+     ROPE is a RoPE table from make-rope-embedding, or #f.  Variables:
+     the dense layers wq, wk, wv, wo (d_model -> d_model), each with
+     weight and, when USE-BIAS is true, bias.
+
+     A batch input (b, seq_len, d_model) is attended in one step for all
+     examples and heads (batched matrix products); positions attend only
+     within their own example.
+
+     layer-apply takes, besides training?:
+       position:  absolute position of the first input row (default 0)
+       kv-cache:  optional KV cache object; the keys and values of the
+                  input are appended at POSITION and attention covers
+                  the whole cached prefix
+       layer-idx: the layer's index in the cache (default 0)
+     The cache lives outside the variables; the spec is stateless."
+    (unless (zero? (modulo d-model n-heads))
+      (error 'make-attention-spec
+             (format #f "d_model (~A) must be divisible by n_heads (~A)"
+                     d-model n-heads)))
+    (let* ((name (->spec-name name))
+           (proj (lambda (n)
+                   (make-dense-spec d-model d-model use-bias: use-bias
+                                    init: init dtype: dtype name: n)))
+           (wq (proj 'wq))
+           (wk (proj 'wk))
+           (wv (proj 'wv))
+           (wo (proj 'wo))
+           (children (list wq wk wv wo)))
+
+      ;; The attention heads, before the output projection, of a batch
+      ;; INPUT (b, seq_len, d_model), all examples and heads at once: the
+      ;; projections are regrouped into (b * n_heads, seq_len, head_size),
+      ;; the scores and the weighted values are batched matrix products,
+      ;; and the softmax runs over the rows of all score matrices.
+      ;; Positions attend only within their own example.
+      (define (batch-attention vars input position)
+        (let* ((shape (tensor-shape input))
+               (b (car shape))
+               (l (cadr shape))
+               (hs (quotient d-model n-heads))
+               (bh (* b n-heads))
+               (q (child-output wq vars input))
+               (k (child-output wk vars input))
+               (v (child-output wv vars input))
+               (q-rot (if rope (rope-rotate-rows q rope position) q))
+               (k-rot (if rope (rope-rotate-rows k rope position) k))
+               (heads (lambda (t)
+                        (reshape (transpose-tensor (reshape t (list b l n-heads hs)) '(0 2 1 3))
+                                 (list bh l hs))))
+               (scores (scale-op (batched-matmul (heads q-rot)
+                                                 (transpose-tensor (heads k-rot) '(0 2 1)))
+                                 (/ 1.0 (sqrt (exact->inexact hs)))))
+               (masked (if causal?
+                           (add scores (repeated-causal-mask bh l (tensor-dtype input)))
+                           scores))
+               (probs (reshape (softmax (reshape masked (list (* bh l) l)) axis: -1)
+                               (list bh l l)))
+               (o (batched-matmul probs (heads v))))
+          (reshape (transpose-tensor (reshape o (list b n-heads l hs)) '(0 2 1 3))
+                   (list b l d-model))))
+
+      (object
+       ((spec? self) #t)
+       ((attention-spec? self) #t)
+       ((spec-name self) name)
+       ((spec-type self) 'attention)
+       ((layer-input-size self) d-model)
+       ((layer-output-size self) d-model)
+
+       ((layer-init self #!key (rng #f))
+        (init-children children rng))
+
+       ((layer-apply self vars input #!key (training? #f) (position 0)
+                     (kv-cache #f) (layer-idx 0))
+        (cond
+         ((lazy-tensor? input)
+          (when kv-cache
+            (error 'attention "a KV cache needs strict tensors"))
+          (let* ((shape (tensor-shape input))
+                 (batch (if (> (length shape) 2) input (reshape input (cons 1 shape))))
+                 (heads (lazy-multihead-attention (child-output wq vars batch)
+                                                  (child-output wk vars batch)
+                                                  (child-output wv vars batch)
+                                                  n-heads rope position causal?))
+                 (y (child-output wo vars heads)))
+            (values (if (> (length shape) 2) y (reshape y shape))
+                    (vars-state vars))))
+         ((> (length (tensor-shape input)) 2)
+          (when kv-cache
+            (error 'attention "a KV cache needs a single (seq_len, d_model) input"))
+          (values (child-output wo vars (batch-attention vars input position))
+                  (vars-state vars)))
+         (else
+            (let* ((q (child-output wq vars input))
+                   (k (child-output wk vars input))
+                   (v (child-output wv vars input))
+                   (q-rot (if rope (rope-rotate-rows q rope position) q))
+                   (k-rot (if rope (rope-rotate-rows k rope position) k)))
+              (let-values (((k-all v-all)
+                            (if kv-cache
+                                (let ((t (car (tensor-shape input))))
+                                  (cache-kv-pair! kv-cache layer-idx k-rot v position)
+                                  (let-values (((kc vc) (get-cached-kv kv-cache layer-idx
+                                                                       (+ position t -1))))
+                                    (values (reshape kc (list (+ position t) d-model))
+                                            (reshape vc (list (+ position t) d-model)))))
+                                (values k-rot v))))
+                (values (child-output wo vars (multihead-attention-core q-rot k-all v-all n-heads
+                                                                        causal?: causal?))
+                        (vars-state vars)))))))
+
+       ((layer-config self)
+        `((type . attention)
+          (name . ,name)
+          (d-model . ,d-model)
+          (n-heads . ,n-heads)
+          (rope . ,(rope->config rope))
+          (causal? . ,causal?)
+          (use-bias . ,use-bias)
+          (init . ,init)
+          (dtype . ,dtype))))))
+
+  (register-spec-type!
+   'attention
+   (lambda (c)
+     (make-attention-spec (config-ref c 'd-model) (config-ref c 'n-heads)
+                          rope: (config->rope (config-ref c 'rope) (config-ref c 'dtype))
+                          causal?: (config-ref c 'causal?)
+                          use-bias: (config-ref c 'use-bias)
+                          init: (config-ref c 'init)
+                          dtype: (config-ref c 'dtype)
+                          name: (config-ref c 'name))))
 
   (define-predicate multihead-attention?)
 
@@ -459,74 +749,19 @@
                                    (causal? #f)
                                    (dtype 'f32)
                                    (name "MultiHeadAttention"))
-    "Multi-head self-attention with optional RoPE and causal masking.
-
-     Args:
-       d-model: Model dimension
-       n-heads: Number of attention heads
-       rope: Optional RoPE embedding object
-       causal?: Restrict each position to itself and earlier positions
-       dtype: Data type
+    "Multi-head self-attention with optional RoPE and causal masking,
+     bound to fresh variables.  See make-attention-spec.
 
      Forward args:
        input: (seq_len, d_model) tensor
        position: Absolute position of the first input row
        kv-cache: Optional KV cache object
        layer-idx: Layer index (for caching)"
-
-  (unless (zero? (modulo d-model n-heads))
-    (error 'make-multihead-attention
-           (format #f "d_model (~A) must be divisible by n_heads (~A)"
-                   d-model n-heads)))
-
-  (let* ((head-size (quotient d-model n-heads))
-         (proj (lambda (suffix)
-                 (make-dense-layer d-model d-model
-                                   activation: (make-identity)
-                                   dtype: dtype
-                                   name: (sprintf "~A-~A" name suffix))))
-         (wq (proj "WQ"))
-         (wk (proj "WK"))
-         (wv (proj "WV"))
-         (wo (proj "WO")))
-
-    (object
-     ((layer? self) #t)
-     ((multihead-attention? self) #t)
-     ((layer-name self) name)
-
-     ((forward self input #!key (position 0) (kv-cache #f) (layer-idx 0))
-      (let* ((q (forward wq input))
-             (k (forward wk input))
-             (v (forward wv input))
-             (q-rot (if rope (rope-rotate-rows q rope position) q))
-             (k-rot (if rope (rope-rotate-rows k rope position) k)))
-        (let-values (((k-all v-all)
-                      (if kv-cache
-                          (let ((t (car (tensor-shape input))))
-                            (cache-kv-pair! kv-cache layer-idx k-rot v position)
-                            (let-values (((kc vc) (get-cached-kv kv-cache layer-idx
-                                                                 (+ position t -1))))
-                              (values (reshape kc (list (+ position t) d-model))
-                                      (reshape vc (list (+ position t) d-model)))))
-                          (values k-rot v))))
-          (forward wo (multihead-attention-core q-rot k-all v-all n-heads
-                                                causal?: causal?)))))
-
-     ((parameters self)
-      (append (parameters wq)
-              (parameters wk)
-              (parameters wv)
-              (parameters wo)))
-
-     ((zero-grad-layer! self)
-      (zero-grad-layer! wq)
-      (zero-grad-layer! wk)
-      (zero-grad-layer! wv)
-      (zero-grad-layer! wo))
-
-     ((set-training-mode! self train?) (void))
-     ((set-eval-mode! self) (void)))))
+    (let ((layer (bind-init (make-attention-spec d-model n-heads rope: rope
+                                                 causal?: causal? dtype: dtype
+                                                 name: name))))
+      (object-with-ancestors ((base layer))
+        ((multihead-attention? self) #t))))
 
   ;;; ==================================================================
   ;;; Feed-Forward Network (SwiGLU)
@@ -535,49 +770,125 @@
   (define-predicate ffn-block?)
 
   (define (make-ffn-block d-model d-ff #!key (dtype 'f32) (name "FFN"))
-    "Feed-forward network with SwiGLU activation.
+    "Feed-forward network with SwiGLU activation, bound to fresh
+     variables:
 
-     FFN(x) = (SiLU(W1(x)) . W3(x)) W2
+     FFN(x) = W2 (SiLU(W1 x) . W3 x)
 
-     where . is element-wise multiplication."
-
-    (let ((w1 (make-dense-layer d-model d-ff
-                                activation: (make-identity)
-                                dtype: dtype
-                                name: (sprintf "~A-W1" name)))
-          (w2 (make-dense-layer d-ff d-model
-                                activation: (make-identity)
-                                dtype: dtype
-                                name: (sprintf "~A-W2" name)))
-          (w3 (make-dense-layer d-model d-ff
-                                activation: (make-identity)
-                                dtype: dtype
-                                name: (sprintf "~A-W3" name))))
-
-      (object
-       ((layer? self) #t)
-       ((ffn-block? self) #t)
-       ((layer-name self) name)
-
-       ((forward self x)
-        (forward w2 (mul (silu (forward w1 x)) (forward w3 x))))
-
-       ((parameters self)
-        (append (parameters w1)
-                (parameters w2)
-                (parameters w3)))
-
-       ((zero-grad-layer! self)
-        (zero-grad-layer! w1)
-        (zero-grad-layer! w2)
-        (zero-grad-layer! w3))
-
-       ((set-training-mode! self train?) (void))
-       ((set-eval-mode! self) (void)))))
+     where . is element-wise multiplication and W1, W3 map D-MODEL to
+     D-FF.  See make-swiglu-spec."
+    (let ((layer (bind-init (make-swiglu-spec d-model hidden-dim: d-ff
+                                              dtype: dtype name: name))))
+      (object-with-ancestors ((base layer))
+        ((ffn-block? self) #t))))
 
   ;;; ==================================================================
   ;;; Transformer Block
   ;;; ==================================================================
+
+  (define-predicate transformer-block-spec?)
+
+  (define (make-transformer-block-spec d-model n-heads d-ff
+                                       #!key
+                                       (rope #f)
+                                       (causal? #f)
+                                       (use-bias #t)
+                                       (learnable-norm #t)
+                                       (norm-position 'pre)
+                                       (eps 1e-5)
+                                       (init 'uniform)
+                                       (dtype 'f32)
+                                       (name 'transformer-block))
+    "Spec of one transformer block: self-attention A (make-attention-spec)
+     and a SwiGLU feed-forward network F with hidden size D-FF, with
+     RMSNorms N1, N2.  The input is (seq_len, d_model) or a batch
+     (b, seq_len, d_model).
+
+     NORM-POSITION 'pre:   h = x + A(N1(x)),   y = h + F(N2(h))
+     NORM-POSITION 'post:  h = N1(x + A(x)),   y = N2(h + F(h))
+
+     LEARNABLE-NORM false gives RMSNorm without weight; EPS is its
+     epsilon.  USE-BIAS applies to every dense layer.  layer-apply takes
+     the attention keywords position:, kv-cache: and layer-idx:.
+
+     Variables, in this order: norm1, norm2, attn, ffn."
+    (unless (memq norm-position '(pre post))
+      (error 'make-transformer-block-spec "norm-position must be 'pre or 'post"
+             norm-position))
+    (let* ((name (->spec-name name))
+           (norm1 (make-rmsnorm-spec d-model learnable-weight: learnable-norm eps: eps
+                                     dtype: dtype name: 'norm1))
+           (norm2 (make-rmsnorm-spec d-model learnable-weight: learnable-norm eps: eps
+                                     dtype: dtype name: 'norm2))
+           (attn (make-attention-spec d-model n-heads rope: rope causal?: causal?
+                                      use-bias: use-bias init: init dtype: dtype
+                                      name: 'attn))
+           (ffn (make-swiglu-spec d-model hidden-dim: d-ff use-bias: use-bias
+                                  init: init dtype: dtype name: 'ffn))
+           (children (list norm1 norm2 attn ffn)))
+      (object
+       ((spec? self) #t)
+       ((transformer-block-spec? self) #t)
+       ((spec-name self) name)
+       ((spec-type self) 'transformer-block)
+       ((layer-input-size self) d-model)
+       ((layer-output-size self) d-model)
+
+       ((layer-init self #!key (rng #f))
+        (init-children children rng))
+
+       ((layer-apply self vars x #!key (training? #f) (position 0)
+                     (kv-cache #f) (layer-idx 0))
+        (define (sub spec state input)
+          (apply-child spec vars state input training?))
+        (define (attend state input)
+          (apply-child attn vars state input training?
+                       position: position kv-cache: kv-cache layer-idx: layer-idx))
+        (case norm-position
+          ((pre)
+           (let*-values (((n1 s) (sub norm1 (vars-state vars) x))
+                         ((a s) (attend s n1))
+                         ((h) (add x a))
+                         ((n2 s) (sub norm2 s h))
+                         ((f s) (sub ffn s n2)))
+             (values (add h f) s)))
+          (else
+           (let*-values (((a s) (attend (vars-state vars) x))
+                         ((h s) (sub norm1 s (add x a)))
+                         ((f s) (sub ffn s h))
+                         ((y s) (sub norm2 s (add h f))))
+             (values y s)))))
+
+       ((layer-config self)
+        `((type . transformer-block)
+          (name . ,name)
+          (d-model . ,d-model)
+          (n-heads . ,n-heads)
+          (d-ff . ,d-ff)
+          (rope . ,(rope->config rope))
+          (causal? . ,causal?)
+          (use-bias . ,use-bias)
+          (learnable-norm . ,learnable-norm)
+          (norm-position . ,norm-position)
+          (eps . ,eps)
+          (init . ,init)
+          (dtype . ,dtype))))))
+
+  (register-spec-type!
+   'transformer-block
+   (lambda (c)
+     (make-transformer-block-spec (config-ref c 'd-model) (config-ref c 'n-heads)
+                                  (config-ref c 'd-ff)
+                                  rope: (config->rope (config-ref c 'rope)
+                                                      (config-ref c 'dtype))
+                                  causal?: (config-ref c 'causal?)
+                                  use-bias: (config-ref c 'use-bias)
+                                  learnable-norm: (config-ref c 'learnable-norm)
+                                  norm-position: (config-ref c 'norm-position)
+                                  eps: (config-ref c 'eps)
+                                  init: (config-ref c 'init)
+                                  dtype: (config-ref c 'dtype)
+                                  name: (config-ref c 'name))))
 
   (define-predicate transformer-block?)
 
@@ -587,47 +898,16 @@
                                  (causal? #f)
                                  (dtype 'f32)
                                  (name "TransformerBlock"))
-    "Single transformer block with attention + FFN.
-
-     Uses pre-normalization (RMSNorm before each sublayer)."
-
-    (let* ((norm1-weight (make-ones-parameter d-model dtype))
-           (norm2-weight (make-ones-parameter d-model dtype))
-           (attention (make-multihead-attention d-model n-heads
-                                                rope: rope
-                                                causal?: causal?
-                                                dtype: dtype
-                                                name: (sprintf "~A-Attn" name)))
-           (ffn (make-ffn-block d-model d-ff
-                                dtype: dtype
-                                name: (sprintf "~A-FFN" name))))
-
-      (object
-       ((layer? self) #t)
-       ((transformer-block? self) #t)
-       ((layer-name self) name)
-
-       ((forward self x #!key (position 0) (kv-cache #f) (layer-idx 0))
-        (let* ((attn-out (forward attention (rmsnorm x norm1-weight)
-                                  position: position
-                                  kv-cache: kv-cache
-                                  layer-idx: layer-idx))
-               (h (add x attn-out)))
-          (add h (forward ffn (rmsnorm h norm2-weight)))))
-
-       ((parameters self)
-        (append (list norm1-weight norm2-weight)
-                (parameters attention)
-                (parameters ffn)))
-
-       ((zero-grad-layer! self)
-        (zero-grad! norm1-weight)
-        (zero-grad! norm2-weight)
-        (zero-grad-layer! attention)
-        (zero-grad-layer! ffn))
-
-       ((set-training-mode! self train?) (void))
-       ((set-eval-mode! self) (void)))))
+    "Single pre-norm transformer block with attention and a SwiGLU
+     feed-forward network, bound to fresh variables.  See
+     make-transformer-block-spec."
+    (let ((layer (bind-init (make-transformer-block-spec d-model n-heads d-ff
+                                                         rope: rope
+                                                         causal?: causal?
+                                                         dtype: dtype
+                                                         name: name))))
+      (object-with-ancestors ((base layer))
+        ((transformer-block? self) #t))))
 
   ;;; ==================================================================
   ;;; Complete Transformer

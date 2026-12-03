@@ -13,16 +13,20 @@
  ; The benchmark scripts and the am_*_example.scm scripts in examples/
  ; additionally need the array-morphisms-crunch egg; it is not a build
  ; dependency, so the model modules stay independent of the backend in use.
- (dependencies srfi-1 yasos blas nanograd (array-morphisms "3.0"))
+ (dependencies srfi-1 yasos blas (nanograd "3.3") (array-morphisms "3.1"))
 
  (author "Ivan Raikov")
 
  (synopsis "Model components for nanograd.")
 
- (components (extension nanograd-transformer (source "transformer.scm")
+ (components (extension nanograd-blocks (source "blocks.scm")
                         (csc-options "-O2" "-d1"))
+             (extension nanograd-transformer (source "transformer.scm")
+                        (csc-options "-O2" "-d1")
+                        (component-dependencies nanograd-blocks))
              (extension nanograd-mlp-mixer (source "mlp-mixer.scm")
-                        (csc-options "-O2" "-d1"))
+                        (csc-options "-O2" "-d1")
+                        (component-dependencies nanograd-blocks))
              (extension nanograd-resnet (source "resnet.scm")
                         (csc-options "-O2" "-d1"))
              (extension nanograd-am-common (source "am-common.scm")
